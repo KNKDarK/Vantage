@@ -1,0 +1,500 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, errorText } from "./lib/api";
+import type { Dashboard, Note, NoteFilter, Toast } from "./lib/types";
+import { longDate } from "./lib/format";
+import { dayPlatforms } from "./lib/schedule";
+import { audio } from "./lib/audio";
+import {
+  CURRENCY_KEY,
+  SOUND_KEY,
+  XP_KEY,
+  XP_PER_LEVEL,
+  multiplierFor,
+  readNumber,
+  registerVisit,
+  seedXp,
+  type Currency,
+} from "./lib/cockpit";
+import Ambient from "./components/Ambient";
+import CommandBar from "./components/CommandBar";
+import TodayBlock from "./components/TodayBlock";
+import PipelineStrip from "./components/PipelineStrip";
+import PlatformBoard from "./components/PlatformBoard";
+import NotFinished from "./components/NotFinished";
+import TodoList from "./components/TodoList";
+import NotesTimeline from "./components/NotesTimeline";
+import { LogWorkModal, PayoutModal, QuickNoteModal } from "./components/Modals";
+import { Floaters, Toasts, type Floater } from "./components/ui";
+import { Spinner } from "./components/icons";
+
+type ModalKind = "work" | "payout" | "note" | null;
+
+const UNFINISHED_STATUSES = new Set(["pending", "assessment"]);
+
+function readCurrency(): Currency {
+  return localStorage.getItem(CURRENCY_KEY) === "INR" ? "INR" : "USD";
+}
+
+function readSound(): boolean {
+  return localStorage.getItem(SOUND_KEY) !== "0";
+}
+
+export default function App() {
+  const [data, setData] = useState<Dashboard | null>(null);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<NoteFilter>("all");
+  const [notesLoading, setNotesLoading] = useState(false);
+  const [modal, setModal] = useState<ModalKind>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [busyMetric, setBusyMetric] = useState<string | null>(null);
+  const [blockRequest, setBlockRequest] = useState<{
+    mins: number;
+    platformId: string | null;
+    nonce: number;
+  } | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [fatal, setFatal] = useState<string | null>(null);
+
+  const [currency, setCurrency] = useState<Currency>(readCurrency);
+  const [sound, setSound] = useState(readSound);
+  const [xp, setXp] = useState(() => readNumber(XP_KEY, 0));
+  const [streak, setStreak] = useState(1);
+  const [combo, setCombo] = useState(1);
+  const [floaters, setFloaters] = useState<Floater[]>([]);
+
+  const hadStoredXp = useRef(localStorage.getItem(XP_KEY) !== null);
+  const seeded = useRef(false);
+  const lastLevel = useRef<number | null>(null);
+
+  const notify = useCallback((message: string, tone: "ok" | "err") => {
+    const id = Date.now() + Math.random();
+    setToasts((current) => [...current.slice(-2), { id, message, tone }]);
+    window.setTimeout(() => setToasts((current) => current.filter((item) => item.id !== id)), 3800);
+  }, []);
+
+  const absorb = useCallback((dashboard: Dashboard) => {
+    setData(dashboard);
+    setNotes(dashboard.notes);
+    setFatal(null);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      absorb(await api.getDashboard());
+    } catch (err) {
+      setFatal(errorText(err));
+    }
+  }, [absorb]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  // Report a legacy `%LOCALAPPDATA%\me` database that was left alone because
+  // both locations exist. Informational only; the dashboard still loads.
+  useEffect(() => {
+    void (async () => {
+      try {
+        const status = await api.startupStatus();
+        if (status.legacyStatus === "conflict" || status.legacyStatus === "failed") {
+          notify(status.legacyMessage ?? "Existing Vantage data needs attention.", "err");
+        }
+      } catch {
+        // Outside the desktop shell: the dashboard call reports real errors.
+      }
+    })();
+  }, [notify]);
+
+  useEffect(() => {
+    setStreak(registerVisit());
+  }, []);
+
+  useEffect(() => {
+    audio.enabled = sound;
+    localStorage.setItem(SOUND_KEY, sound ? "1" : "0");
+  }, [sound]);
+
+  useEffect(() => {
+    localStorage.setItem(CURRENCY_KEY, currency);
+  }, [currency]);
+
+  useEffect(() => {
+    localStorage.setItem(XP_KEY, String(xp));
+  }, [xp]);
+
+  // Seed the operator score once from the ledger that already exists.
+  useEffect(() => {
+    if (!data || seeded.current) return;
+    seeded.current = true;
+    if (!hadStoredXp.current) {
+      setXp(seedXp(data));
+    }
+  }, [data]);
+
+  const multiplier = multiplierFor(streak);
+  const level = Math.floor(xp / XP_PER_LEVEL) + 1;
+  const xpInLevel = xp % XP_PER_LEVEL;
+
+  useEffect(() => {
+    if (lastLevel.current === null) {
+      lastLevel.current = level;
+      return;
+    }
+    if (level > lastLevel.current) {
+      notify(`RANK UP! OPERATOR LVL ${level} UNLOCKED`, "ok");
+      audio.synthSweep();
+    }
+    lastLevel.current = level;
+  }, [level, notify]);
+
+  const award = useCallback(
+    (base: number, x?: number, y?: number, color = "#00F0FF") => {
+      if (!Number.isFinite(base) || base <= 0) return;
+      const amount = Math.max(1, Math.round(base * multiplier));
+      setXp((current) => current + amount);
+      const id = Date.now() + Math.random();
+      setFloaters((current) => [
+        ...current.slice(-6),
+        {
+          id,
+          amount,
+          x: x ?? window.innerWidth / 2,
+          y: y ?? 140,
+          color,
+        },
+      ]);
+      window.setTimeout(() => {
+        setFloaters((current) => current.filter((item) => item.id !== id));
+      }, 1200);
+      audio.comboHit();
+    },
+    [multiplier]
+  );
+
+  const triggerShake = useCallback(() => {
+    const shell = document.getElementById("cockpit-shell");
+    if (!shell) return;
+    shell.classList.remove("shake-hit");
+    void shell.offsetWidth;
+    shell.classList.add("shake-hit");
+  }, []);
+
+  useEffect(() => {
+    if (!data) return;
+    const pristine = query.trim() === "" && filter === "all";
+    if (pristine) {
+      setNotes(data.notes);
+      setNotesLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setNotesLoading(true);
+    const handle = window.setTimeout(async () => {
+      try {
+        const result = await api.listNotes(
+          query.trim() === "" ? null : query.trim(),
+          filter === "all" ? null : filter
+        );
+        if (!cancelled) setNotes(result);
+      } catch (err) {
+        if (!cancelled) notify(errorText(err), "err");
+      } finally {
+        if (!cancelled) setNotesLoading(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [query, filter, data, notify]);
+
+  const step = useCallback(
+    async (metric: string, delta: number) => {
+      if (busyMetric) return;
+      setBusyMetric(`${metric}:${delta}`);
+      try {
+        absorb(await api.bumpPipeline(metric, delta));
+        if (delta > 0) {
+          setCombo((current) => Math.min(3, Number((current + 0.1 * delta).toFixed(1))));
+          triggerShake();
+          award(delta * 25, undefined, undefined, "#00F0FF");
+        } else {
+          audio.click();
+        }
+      } catch (err) {
+        notify(errorText(err), "err");
+      } finally {
+        setBusyMetric(null);
+      }
+    },
+    [absorb, award, busyMetric, notify, triggerShake]
+  );
+
+  const updatePlatform = useCallback(
+    async (
+      platformId: string,
+      patch: { status?: string | null; nextAction?: string | null; blocker?: string | null }
+    ): Promise<boolean> => {
+      try {
+        absorb(
+          await api.updatePlatform(
+            platformId,
+            patch.status ?? null,
+            patch.nextAction ?? null,
+            patch.blocker ?? null
+          )
+        );
+        return true;
+      } catch (err) {
+        notify(errorText(err), "err");
+        return false;
+      }
+    },
+    [absorb, notify]
+  );
+
+  const updateDay = useCallback(
+    async (dayIdx: number, patch: { focusPlan?: string; blockMins?: number }) => {
+      try {
+        absorb(await api.updateSchedule(dayIdx, patch.focusPlan ?? null, patch.blockMins ?? null));
+      } catch (err) {
+        notify(errorText(err), "err");
+      }
+    },
+    [absorb, notify]
+  );
+
+  const startBlock = useCallback((mins: number, platformId: string | null) => {
+    setBlockRequest({ mins, platformId, nonce: Date.now() });
+  }, []);
+
+  const runReview = useCallback(async () => {
+    setReviewing(true);
+    try {
+      const outcome = await api.runReview();
+      absorb(await api.getDashboard());
+      audio.synthSweep();
+      award(75, window.innerWidth * 0.78, 120, "#A855F7");
+      notify(
+        outcome.startedServer
+          ? "Digest ready — llama-server was started on demand."
+          : "Evening digest ready.",
+        "ok"
+      );
+    } catch (err) {
+      notify(errorText(err), "err");
+    } finally {
+      setReviewing(false);
+    }
+  }, [absorb, award, notify]);
+
+  const toggleCurrency = useCallback(() => {
+    audio.click();
+    setCurrency((current) => (current === "USD" ? "INR" : "USD"));
+  }, []);
+
+  const toggleSound = useCallback(() => {
+    const next = !sound;
+    setSound(next);
+    audio.enabled = next;
+    if (next) audio.click();
+  }, [sound]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (document.activeElement?.tagName ?? "").toUpperCase();
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+      if (e.key === "Escape") {
+        setModal(null);
+        return;
+      }
+      if (modal || document.querySelector('[data-hud-modal="open"]')) return;
+      const key = e.key.toLowerCase();
+      if (key === "l") setModal("work");
+      if (key === "p") setModal("payout");
+      if (key === "n") setModal("note");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [modal]);
+
+  if (fatal && !data) {
+    return (
+      <div className="relative grid h-full place-items-center p-8">
+        <Ambient />
+        <div className="hud-panel hud-cut reticle-box animate-rise relative z-20 max-w-lg p-6 text-center">
+          <h1 className="font-display text-lg font-bold uppercase tracking-wider text-slate-50">
+            Vantage could not read me.db
+          </h1>
+          <p className="mt-2 text-[12px] leading-relaxed text-slate-400">
+            The desktop shell provides the SQLite bridge. Launch it with{" "}
+            <span className="font-mono text-cyan-300">npm run tauri dev</span> and keep{" "}
+            <span className="font-mono text-slate-300">me.db</span> beside{" "}
+            <span className="font-mono text-slate-300">config.json</span> in the app data folder.
+          </p>
+          <pre className="mt-3 max-h-32 overflow-auto border border-white/10 bg-black/60 p-2.5 text-left font-mono text-[10.5px] leading-relaxed text-rose-300">
+            {fatal}
+          </pre>
+          <button type="button" className="btn btn-accent mt-4" onClick={() => void refresh()}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div className="relative grid h-full place-items-center">
+        <Ambient />
+        <div className="relative z-20 flex items-center gap-2 font-mono text-[12px] text-slate-400">
+          <Spinner className="h-4 w-4 text-cyan-300" />
+          Loading ledger…
+        </div>
+      </div>
+    );
+  }
+
+  const todayDay = data.schedule.find((day) => day.dayIdx === data.todayIdx) ?? null;
+  const todayIds = new Set(dayPlatforms(todayDay));
+  const unfinished = data.platforms.filter(
+    (platform) => UNFINISHED_STATUSES.has(platform.status) && !todayIds.has(platform.platformId)
+  );
+  const emphasis =
+    todayDay && todayDay.appTarget > 0
+      ? "applications"
+      : todayDay && todayDay.proposalTarget > 0
+        ? "proposals"
+        : null;
+
+  const operator = {
+    level,
+    xp: xpInLevel,
+    xpMax: XP_PER_LEVEL,
+    streak,
+    multiplier,
+  };
+
+  return (
+    <div className={`relative h-full ${modal ? "overflow-hidden" : "overflow-y-auto"}`}>
+      <Ambient />
+
+      <div
+        id="cockpit-shell"
+        className="relative z-20 mx-auto max-w-[1640px] space-y-5 px-3 py-4 sm:px-6"
+      >
+        <CommandBar
+          data={data}
+          onSaved={absorb}
+          notify={notify}
+          onModal={setModal}
+          onReview={() => void runReview()}
+          reviewing={reviewing}
+          blockRequest={blockRequest}
+          operator={operator}
+          currency={currency}
+          onToggleCurrency={toggleCurrency}
+          sound={sound}
+          onToggleSound={toggleSound}
+          onEarn={award}
+        />
+
+        <TodayBlock
+          schedule={data.schedule}
+          todayIdx={data.todayIdx}
+          week={data.week}
+          onStartBlock={startBlock}
+          onUpdateDay={updateDay}
+        />
+
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rotate-45 bg-cyan-400" />
+              <h2 className="font-display text-xs font-bold uppercase tracking-widest text-cyan-300 sm:text-sm">
+                HIGH-VELOCITY OUTPUT ENGINES {"//"} {longDate(data.today).toUpperCase()}
+              </h2>
+            </div>
+            <div className="num flex items-center gap-3 font-mono text-xs text-slate-400">
+              <span className="font-bold text-amber-300">COMBO: {combo.toFixed(1)}x</span>
+              <span>{"//"}</span>
+              <span>{data.kpis.totalMins} mins logged</span>
+              <span>{"//"}</span>
+              <span>{data.platforms.length} RIGS ONLINE</span>
+            </div>
+          </div>
+
+          <PipelineStrip
+            rows={data.pipeline}
+            onStep={step}
+            busyKey={busyMetric}
+            emphasis={emphasis}
+          />
+        </section>
+
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+          <div className="space-y-5 xl:col-span-7">
+            <PlatformBoard
+              data={data}
+              onUpdate={updatePlatform}
+              onEarn={award}
+              notify={notify}
+            />
+            <NotFinished platforms={unfinished} onUpdate={updatePlatform} notify={notify} />
+            <TodoList
+              onComplete={(amount) => award(amount, window.innerWidth * 0.38, 220, "#00F0FF")}
+              notify={notify}
+            />
+          </div>
+
+          <aside className="xl:col-span-5">
+            <NotesTimeline
+              notes={notes}
+              digest={data.digest}
+              dashboard={data}
+              query={query}
+              setQuery={setQuery}
+              filter={filter}
+              setFilter={setFilter}
+              loading={notesLoading}
+              onReview={() => void runReview()}
+              reviewing={reviewing}
+            />
+          </aside>
+        </div>
+      </div>
+
+      {modal === "work" ? (
+        <LogWorkModal
+          dashboard={data}
+          onClose={() => setModal(null)}
+          onSaved={absorb}
+          notify={notify}
+          onEarn={award}
+        />
+      ) : null}
+      {modal === "payout" ? (
+        <PayoutModal
+          dashboard={data}
+          onClose={() => setModal(null)}
+          onSaved={absorb}
+          notify={notify}
+          onEarn={award}
+        />
+      ) : null}
+      {modal === "note" ? (
+        <QuickNoteModal
+          dashboard={data}
+          onClose={() => setModal(null)}
+          onSaved={absorb}
+          notify={notify}
+          onEarn={award}
+        />
+      ) : null}
+
+      <Floaters items={floaters} />
+      <Toasts toasts={toasts} />
+    </div>
+  );
+}

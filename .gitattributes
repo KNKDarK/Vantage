@@ -1,0 +1,14 @@
+# Store LF in the repository and check LF out on every platform.
+* text=auto eol=lf
+
+# Windows-native scripts stay CRLF if they are ever added.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets must never be line-ending converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.icns binary

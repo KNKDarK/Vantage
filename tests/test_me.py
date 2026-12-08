@@ -556,5 +556,37 @@ class CorruptDestinationTests(unittest.TestCase):
                 self.assertEqual(me.db_path().read_bytes(), b"not sqlite at all")
 
 
+class Phase2DataReliabilityTests(unittest.TestCase):
+    def test_backup_validate_export_prefs_and_todos_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    out = StringIO()
+                    with redirect_stdout(out):
+                        me.cmd_validate(conn, argparse.Namespace())
+                        me.cmd_prefs(conn, argparse.Namespace(currency="INR", timezone="Asia/Kolkata"))
+                        me.cmd_todos(
+                            conn,
+                            argparse.Namespace(action="add", priority="high", rest=["Ship", "release"]),
+                        )
+                        backup_file = root / "manual-backup.db"
+                        me.cmd_backup(conn, argparse.Namespace(out=str(backup_file)))
+                        json_file = root / "export.json"
+                        me.cmd_export(conn, argparse.Namespace(format="json", out=str(json_file)))
+                        csv_dir = root / "csv_out"
+                        me.cmd_export(conn, argparse.Namespace(format="csv", out=str(csv_dir)))
+                    text = out.getvalue()
+                    self.assertIn("OK: integrity=ok", text)
+                    self.assertIn("currency=INR timezone=Asia/Kolkata", text)
+                    self.assertTrue(backup_file.is_file())
+                    self.assertTrue(json_file.is_file())
+                    self.assertTrue((csv_dir / "todos.csv").is_file())
+                    self.assertIn("Ship release", (csv_dir / "todos.csv").read_text(encoding="utf-8"))
+                finally:
+                    conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

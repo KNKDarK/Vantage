@@ -1,5 +1,6 @@
 ﻿#!/usr/bin/env python3
 import argparse
+import csv
 import datetime as dt
 import json
 import math
@@ -11,6 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -417,11 +419,13 @@ def get_db() -> sqlite3.Connection:
     ensure_config_file()
     conn = None
     try:
-        conn = sqlite3.connect(path)
+        conn = sqlite3.connect(path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
         init_db(conn)
     except sqlite3.Error as exc:
         if conn is not None:
@@ -934,6 +938,139 @@ def cmd_paths(conn: sqlite3.Connection, _args: argparse.Namespace) -> None:
     print(f"Schema version: {schema_version(conn)}")
 
 
+def cmd_validate(conn: sqlite3.Connection, _args: argparse.Namespace) -> None:
+    integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+    tables = _user_tables(conn)
+    missing = sorted(LEGACY_CORE_TABLES - tables)
+    ver = schema_version(conn)
+    if integrity != "ok" or missing:
+        print(f"INVALID: integrity={integrity}, missing={missing}", file=sys.stderr)
+        sys.exit(1)
+    print(f"OK: integrity={integrity}, schema_version={ver}")
+
+
+def cmd_backup(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    if args.out:
+        target = Path(args.out)
+    else:
+        bdir = app_dir() / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        target = bdir / f"vantage-backup-{int(time.time())}.db"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dst = sqlite3.connect(target)
+    try:
+        conn.backup(dst)
+    finally:
+        dst.close()
+    verify = sqlite3.connect(target)
+    try:
+        integrity = verify.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            target.unlink(missing_ok=True)
+            print(f"Backup validation failed: {integrity}", file=sys.stderr)
+            sys.exit(1)
+    finally:
+        verify.close()
+    print(f"Backup saved and verified: {target}")
+
+
+def cmd_export(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    stamp = int(time.time())
+    if args.format == "json":
+        target = Path(args.out) if args.out else app_dir() / "exports" / f"vantage-export-{stamp}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        prefs = dict(conn.execute("SELECT currency, timezone, sound_enabled FROM user_preferences WHERE id = 1").fetchone())
+        op = dict(conn.execute("SELECT xp, visit_days, debrief_reason, debrief_result, localstorage_migrated FROM operator_state WHERE id = 1").fetchone())
+        payload = {
+            "app": "Vantage",
+            "exportedAt": now_iso(),
+            "schemaVersion": schema_version(conn),
+            "preferences": prefs,
+            "operatorState": op,
+            "platforms": [dict(r) for r in conn.execute("SELECT * FROM platforms ORDER BY id")],
+            "workSessions": [dict(r) for r in conn.execute("SELECT * FROM work_sessions ORDER BY id")],
+            "payouts": [dict(r) for r in conn.execute("SELECT * FROM payouts ORDER BY id")],
+            "pipelineLogs": [dict(r) for r in conn.execute("SELECT * FROM pipeline_logs ORDER BY log_date, metric")],
+            "dailyTargets": [dict(r) for r in conn.execute("SELECT * FROM daily_targets ORDER BY metric")],
+            "weeklySchedule": [dict(r) for r in conn.execute("SELECT * FROM weekly_schedule ORDER BY day_idx")],
+            "notes": [dict(r) for r in conn.execute("SELECT * FROM notes ORDER BY id")],
+            "todos": [dict(r) for r in conn.execute("SELECT * FROM todos ORDER BY created_at DESC")],
+        }
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(target)
+        print(f"JSON export saved: {target}")
+        return
+
+    out_dir = Path(args.out) if args.out else app_dir() / "exports" / f"vantage-csv-{stamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tables = [
+        ("platforms.csv", "SELECT id, status, last_checked_at, next_action, blocker FROM platforms ORDER BY id"),
+        ("work_sessions.csv", "SELECT id, platform_id, started_at, duration_mins, focus_mode, notes FROM work_sessions ORDER BY id"),
+        ("payouts.csv", "SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id"),
+        ("pipeline_logs.csv", "SELECT log_date, metric, count FROM pipeline_logs ORDER BY log_date, metric"),
+        ("notes.csv", "SELECT id, note_type, source, platform_id, session_id, title, body_md, created_at FROM notes ORDER BY id"),
+        ("todos.csv", "SELECT id, text, done, priority, created_at FROM todos ORDER BY created_at DESC"),
+    ]
+    for fname, sql in tables:
+        cur = conn.execute(sql)
+        headers = [d[0] for d in cur.description]
+        dest = out_dir / fname
+        tmp = out_dir / f".{fname}.tmp"
+        with tmp.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(headers)
+            for row in cur.fetchall():
+                writer.writerow(["" if v is None else v for v in row])
+        tmp.replace(dest)
+    print(f"CSV export saved: {out_dir}")
+
+
+def cmd_prefs(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    if args.currency:
+        curr = args.currency.upper()
+        if curr not in {"USD", "INR"}:
+            print("Currency must be USD or INR.", file=sys.stderr)
+            sys.exit(1)
+        conn.execute("UPDATE user_preferences SET currency = ?, updated_at = datetime('now') WHERE id = 1", (curr,))
+    if args.timezone:
+        conn.execute("UPDATE user_preferences SET timezone = ?, updated_at = datetime('now') WHERE id = 1", (args.timezone.strip(),))
+    conn.commit()
+    row = conn.execute("SELECT currency, timezone, sound_enabled FROM user_preferences WHERE id = 1").fetchone()
+    print(f"currency={row['currency']} timezone={row['timezone']} sound={bool(row['sound_enabled'])}")
+
+
+def cmd_todos(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    if args.action == "add":
+        text = " ".join(args.rest).strip()
+        if not text:
+            print("Todo text cannot be empty.", file=sys.stderr)
+            sys.exit(1)
+        tid = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO todos (id, text, done, priority, created_at) VALUES (?, ?, 0, ?, ?)",
+            (tid, text, args.priority, int(time.time() * 1000)),
+        )
+        conn.commit()
+        print(f"Added todo {tid}: {text}")
+    elif args.action == "done":
+        if not args.rest:
+            print("Provide todo id.", file=sys.stderr)
+            sys.exit(1)
+        conn.execute("UPDATE todos SET done = 1 WHERE id = ?", (args.rest[0],))
+        conn.commit()
+    elif args.action == "rm":
+        if not args.rest:
+            print("Provide todo id.", file=sys.stderr)
+            sys.exit(1)
+        conn.execute("DELETE FROM todos WHERE id = ?", (args.rest[0],))
+        conn.commit()
+    rows = conn.execute("SELECT id, text, done, priority FROM todos ORDER BY created_at DESC").fetchall()
+    for r in rows:
+        mark = "x" if r["done"] else " "
+        print(f"[{mark}] ({r['priority']}) {r['id']}  {r['text']}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="me", description="Personal Command Center CLI")
     sub = p.add_subparsers(dest="cmd")
@@ -978,6 +1115,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_notes.add_argument("query", nargs="*")
 
     sub.add_parser("review", help="Run evening llama-server review & digest")
+    sub.add_parser("validate", help="Validate SQLite database integrity and schema")
+
+    sp_backup = sub.add_parser("backup", help="Create a WAL-safe verified SQLite backup")
+    sp_backup.add_argument("--out", default=None)
+
+    sp_export = sub.add_parser("export", help="Export Vantage data to JSON or CSV")
+    sp_export.add_argument("--format", choices=["json", "csv"], default="json")
+    sp_export.add_argument("--out", default=None)
+
+    sp_prefs = sub.add_parser("prefs", help="View or update currency and timezone preferences")
+    sp_prefs.add_argument("--currency", default=None)
+    sp_prefs.add_argument("--timezone", default=None)
+
+    sp_todos = sub.add_parser("todos", help="List or manage persistent SQLite todos")
+    sp_todos.add_argument("action", nargs="?", default="list", choices=["list", "add", "done", "rm"])
+    sp_todos.add_argument("--priority", default="med", choices=["low", "med", "high"])
+    sp_todos.add_argument("rest", nargs="*")
     return p
 
 
@@ -1006,6 +1160,11 @@ def main() -> None:
         "note": cmd_note,
         "notes": cmd_notes,
         "review": cmd_review,
+        "validate": cmd_validate,
+        "backup": cmd_backup,
+        "export": cmd_export,
+        "prefs": cmd_prefs,
+        "todos": cmd_todos,
     }
     dispatch[args.cmd](conn, args)
 

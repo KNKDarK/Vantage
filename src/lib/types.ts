@@ -91,3 +91,94 @@ export type WeekEvaluation = {
 export type NoteFilter = "all" | "auto_session" | "auto_digest" | "auto_milestone" | "manual";
 
 export type Toast = { id: number; message: string; tone: "ok" | "err" };
+
+export type TodoItem = {
+  id: string;
+  text: string;
+  done: boolean;
+  priority: "low" | "med" | "high";
+  createdAt: number;
+};
+
+export type DebriefResult = {
+  week: string;
+  points: number;
+  verdict: string;
+  breakdown: string[];
+};
+
+export type OperatorState = {
+  xp: number;
+  visitDays: string[];
+  debriefReason: string;
+  debriefResult: DebriefResult | null;
+  localstorageMigrated: boolean;
+};
+
+export type UserPreferences = {
+  currency: "USD" | "INR";
+  timezone: string;
+  soundEnabled: boolean;
+};
+
+export type ClientState = {
+  todos: TodoItem[];
+  operator: OperatorState;
+  preferences: UserPreferences;
+};
+
+export type LocalStorageMigrationPayload = {
+  todos: TodoItem[];
+  xp: number | null;
+  visitDays: string[];
+  currency: "USD" | "INR" | null;
+  soundEnabled: boolean | null;
+  debriefReason: string | null;
+  debriefResult: DebriefResult | null;
+};
+
+export type TableCount = {
+  table: string;
+  count: number;
+};
+
+export type ValidationReport = {
+  valid: boolean;
+  integrity: string;
+  schemaVersion: number;
+  tableCounts: TableCount[];
+  message: string;
+};
+
+export type BackupReport = {
+  path: string;
+  sizeBytes: number;
+  schemaVersion: number;
+  tableCounts: TableCount[];
+};
+
+export type BackupEntry = {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  modifiedEpochSecs: number;
+};
+
+export type RestoreReport = {
+  restoredFrom: string;
+  safetyBackup: string | null;
+  schemaVersion: number;
+  tableCounts: TableCount[];
+};
+
+export type ExportReport = {
+  format: string;
+  path: string;
+  recordCount: number;
+};
+
+export type CsvExportReport = {
+  directory: string;
+  files: string[];
+  totalRows: number;
+};

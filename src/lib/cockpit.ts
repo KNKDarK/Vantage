@@ -32,10 +32,21 @@ export function seedXp(d: Dashboard): number {
   return Math.max(0, Math.round(earned));
 }
 
-function isoDay(date = new Date()): string {
+export function isoDay(date = new Date()): string {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${date.getFullYear()}-${month}-${day}`;
+}
+
+export function streakFromDays(days: string[], reference = new Date()): number {
+  const set = new Set(days);
+  let streak = 0;
+  const cursor = new Date(reference);
+  while (set.has(isoDay(cursor))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return Math.max(1, streak);
 }
 
 // Records today's visit and returns the consecutive-day streak ending today.
@@ -47,14 +58,7 @@ export function registerVisit(): number {
     days.add(isoDay());
     const trimmed = [...days].sort().slice(-90);
     localStorage.setItem(STREAK_KEY, JSON.stringify(trimmed));
-
-    let streak = 0;
-    const cursor = new Date();
-    while (trimmed.includes(isoDay(cursor))) {
-      streak += 1;
-      cursor.setDate(cursor.getDate() - 1);
-    }
-    return Math.max(1, streak);
+    return streakFromDays(trimmed);
   } catch {
     return 1;
   }

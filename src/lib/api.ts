@@ -1,5 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Dashboard, Note, ReviewOutcome, StartupStatus, WeekEvaluation } from "./types";
+import type {
+  BackupEntry,
+  BackupReport,
+  ClientState,
+  CsvExportReport,
+  Dashboard,
+  DebriefResult,
+  ExportReport,
+  LocalStorageMigrationPayload,
+  Note,
+  OperatorState,
+  RestoreReport,
+  ReviewOutcome,
+  StartupStatus,
+  TodoItem,
+  UserPreferences,
+  ValidationReport,
+  WeekEvaluation,
+} from "./types";
 
 export const api = {
   startupStatus: () => invoke<StartupStatus>("startup_status"),
@@ -30,6 +48,44 @@ export const api = {
   runReview: () => invoke<ReviewOutcome>("run_evening_review"),
 
   evaluateWeek: (reason: string) => invoke<WeekEvaluation>("evaluate_week_reason", { reason }),
+
+  getClientState: () => invoke<ClientState>("get_client_state"),
+
+  migrateLocalStorage: (payload: LocalStorageMigrationPayload) =>
+    invoke<ClientState>("migrate_local_storage", { payload }),
+
+  addTodo: (id: string, text: string, priority: string, createdAt: number) =>
+    invoke<TodoItem[]>("add_todo", { id, text, priority, createdAt }),
+
+  toggleTodo: (id: string) => invoke<TodoItem[]>("toggle_todo", { id }),
+
+  deleteTodo: (id: string) => invoke<TodoItem[]>("delete_todo", { id }),
+
+  addXp: (delta: number) => invoke<OperatorState>("add_xp", { delta }),
+
+  registerVisit: (day: string) => invoke<OperatorState>("register_visit", { day }),
+
+  saveDebrief: (reason: string, result: DebriefResult | null) =>
+    invoke<OperatorState>("save_debrief", { reason, result }),
+
+  updatePreferences: (patch: { currency?: string; timezone?: string; soundEnabled?: boolean }) =>
+    invoke<UserPreferences>("update_preferences", patch),
+
+  validateDatabase: () => invoke<ValidationReport>("validate_database"),
+
+  createBackup: (destPath: string | null = null) =>
+    invoke<BackupReport>("create_backup", { destPath }),
+
+  listBackups: () => invoke<BackupEntry[]>("list_backups"),
+
+  restoreBackup: (backupPath: string) =>
+    invoke<RestoreReport>("restore_backup", { backupPath }),
+
+  exportJson: (destPath: string | null = null) =>
+    invoke<ExportReport>("export_json", { destPath }),
+
+  exportCsv: (destDir: string | null = null) =>
+    invoke<CsvExportReport>("export_csv", { destDir }),
 };
 
 export function errorText(err: unknown): string {

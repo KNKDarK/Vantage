@@ -40,6 +40,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0003_platform_rates_and_schedule",
         sql: include_str!("../../migrations/0003_platform_rates_and_schedule.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_todos_rewards_and_preferences",
+        sql: include_str!("../../migrations/0004_todos_rewards_and_preferences.sql"),
+    },
 ];
 
 /// Tables that identify a database as the legacy personal Vantage schema.
@@ -59,6 +64,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at TEXT NOT NULL
 );";
 
+/// Newest known schema version; used by the tests to assert agreement with
+/// `me.py` and with the migration files on disk.
+#[cfg(test)]
 pub fn latest_version() -> i64 {
     MIGRATIONS.last().map(|m| m.version).unwrap_or(0)
 }
@@ -75,8 +83,34 @@ pub fn open(db_path: &Path) -> rusqlite::Result<Connection> {
     let _: String = conn
         .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
         .unwrap_or_default();
-    conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout=5000;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA temp_store=MEMORY;",
+    )?;
     Ok(conn)
+}
+
+/// Runs a write closure inside an immediate transaction so concurrent Rust/Python
+/// writers serialize cleanly without mid-transaction SQLITE_BUSY upgrades.
+pub fn with_immediate_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("begin transaction: {e}"))?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("commit transaction: {e}"))?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err.to_string())
+        }
+    }
 }
 
 fn user_tables(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
@@ -547,6 +581,358 @@ fn legacy_import_source(db_path: &Path) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Backup, validation, and safe restoration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCount {
+    pub table: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub integrity: String,
+    pub schema_version: i64,
+    pub table_counts: Vec<TableCount>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupReport {
+    pub path: String,
+    pub size_bytes: u64,
+    pub schema_version: i64,
+    pub table_counts: Vec<TableCount>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntry {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreReport {
+    pub restored_from: String,
+    pub safety_backup: Option<String>,
+    pub schema_version: i64,
+    pub table_counts: Vec<TableCount>,
+}
+
+fn all_table_counts(conn: &Connection) -> Result<Vec<TableCount>, String> {
+    let mut tables = vec![
+        "platforms",
+        "work_sessions",
+        "payouts",
+        "pipeline_logs",
+        "daily_targets",
+        "notes",
+        "weekly_schedule",
+    ];
+    let existing = user_tables(conn).map_err(|e| e.to_string())?;
+    if existing.contains("todos") {
+        tables.push("todos");
+    }
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            .map_err(|e| format!("count {table}: {e}"))?;
+        out.push(TableCount {
+            table: table.to_string(),
+            count,
+        });
+    }
+    Ok(out)
+}
+
+/// Validates SQLite integrity and verifies that the file contains Vantage's
+/// required core tables.
+pub fn validate_database(db_path: &Path) -> Result<ValidationReport, String> {
+    if !db_path.is_file() {
+        return Err(format!("Database file does not exist: {}", db_path.display()));
+    }
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|e| e.to_string())?;
+
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| format!("integrity_check failed on {}: {e}", db_path.display()))?;
+    if integrity != "ok" {
+        return Ok(ValidationReport {
+            valid: false,
+            integrity: integrity.clone(),
+            schema_version: 0,
+            table_counts: Vec::new(),
+            message: format!("Database failed integrity check: {integrity}"),
+        });
+    }
+
+    let tables = user_tables(&conn).map_err(|e| e.to_string())?;
+    let missing: Vec<&str> = LEGACY_CORE_TABLES
+        .iter()
+        .copied()
+        .filter(|table| !tables.contains(*table))
+        .collect();
+    if !missing.is_empty() {
+        return Ok(ValidationReport {
+            valid: false,
+            integrity,
+            schema_version: 0,
+            table_counts: Vec::new(),
+            message: format!("Not a valid Vantage database (missing tables: {})", missing.join(", ")),
+        });
+    }
+
+    let version = schema_version(&conn).map_err(|e| e.to_string())?;
+    let counts = all_table_counts(&conn)?;
+    Ok(ValidationReport {
+        valid: true,
+        integrity,
+        schema_version: version,
+        table_counts: counts,
+        message: format!("Database is healthy (schema v{version})."),
+    })
+}
+
+pub fn backups_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups")
+}
+
+fn timestamped_backup_file(dir: &Path, prefix: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let mut candidate = dir.join(format!("{prefix}-{stamp}.db"));
+    let mut suffix = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!("{prefix}-{stamp}-{suffix}.db"));
+        suffix += 1;
+    }
+    candidate
+}
+
+/// Creates a WAL-safe online backup of `db_path`, validates the resulting file,
+/// and returns its metadata.
+pub fn create_backup(db_path: &Path, dest: Option<&Path>) -> Result<BackupReport, String> {
+    if !db_path.is_file() {
+        return Err(format!("Database file does not exist: {}", db_path.display()));
+    }
+    let target = match dest {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+            let dir = backups_dir(data_dir);
+            fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            timestamped_backup_file(&dir, "vantage-backup")
+        }
+    };
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+
+    let src_conn = open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let src_counts = table_counts(&src_conn)?;
+    if let Err(err) = copy_database(&src_conn, &target) {
+        let _ = fs::remove_file(&target);
+        return Err(err);
+    }
+    drop(src_conn);
+
+    // Validate the newly written backup before reporting success.
+    let validation = match validate_database(&target) {
+        Ok(report) if report.valid => report,
+        Ok(report) => {
+            let _ = fs::remove_file(&target);
+            return Err(format!("Backup validation failed: {}", report.message));
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&target);
+            return Err(format!("Backup validation failed: {err}"));
+        }
+    };
+
+    let dst_conn = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("verify backup counts: {e}"))?;
+    let dst_counts = table_counts(&dst_conn)?;
+    drop(dst_conn);
+    if dst_counts != src_counts {
+        let _ = fs::remove_file(&target);
+        return Err("Backup verification failed: row counts do not match source".into());
+    }
+
+    let size_bytes = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    Ok(BackupReport {
+        path: target.display().to_string(),
+        size_bytes,
+        schema_version: validation.schema_version,
+        table_counts: validation.table_counts,
+    })
+}
+
+pub fn list_backups(data_dir: &Path) -> Vec<BackupEntry> {
+    let dir = backups_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("db") || !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified_epoch_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        out.push(BackupEntry {
+            name: path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup.db")
+                .to_string(),
+            path: path.display().to_string(),
+            size_bytes: meta.len(),
+            modified_epoch_secs,
+        });
+    }
+    out.sort_by(|a, b| b.modified_epoch_secs.cmp(&a.modified_epoch_secs));
+    out
+}
+
+fn remove_wal_sidecars(db_path: &Path) {
+    let base = db_path.to_string_lossy();
+    let _ = fs::remove_file(format!("{base}-wal"));
+    let _ = fs::remove_file(format!("{base}-shm"));
+}
+
+/// Safely restores `db_path` from `backup_path`:
+/// 1. Validates `backup_path` (integrity + Vantage tables) before touching anything.
+/// 2. Creates a pre-restore safety backup of the current database.
+/// 3. Copies into a staging file, migrates to latest schema, and verifies integrity.
+/// 4. Atomically swaps the staging file into `db_path` without stale WAL sidecars.
+pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreReport, String> {
+    if !backup_path.is_file() {
+        return Err(format!("Backup file not found: {}", backup_path.display()));
+    }
+    let check = validate_database(backup_path)?;
+    if !check.valid {
+        return Err(format!("Cannot restore invalid backup: {}", check.message));
+    }
+
+    let safety_backup = if db_path.is_file() {
+        let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+        let dir = backups_dir(data_dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let safety_path = timestamped_backup_file(&dir, "pre-restore");
+        let report = create_backup(db_path, Some(&safety_path))?;
+        Some(report.path)
+    } else {
+        None
+    };
+
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+
+    let staging = PathBuf::from(format!("{}.restore-tmp", db_path.display()));
+    let _ = fs::remove_file(&staging);
+    remove_wal_sidecars(&staging);
+
+    let stage_result = (|| -> Result<ValidationReport, String> {
+        let src_conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open backup {}: {e}", backup_path.display()))?;
+        copy_database(&src_conn, &staging)?;
+        drop(src_conn);
+
+        let staged_conn = open(&staging).map_err(|e| format!("open staged db: {e}"))?;
+        migrate(&staged_conn)?;
+        let _: (i32, i32, i32) = staged_conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| format!("checkpoint staged db: {e}"))?;
+        let _: String = staged_conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+            .map_err(|e| format!("finalize staged db journal: {e}"))?;
+        drop(staged_conn);
+        remove_wal_sidecars(&staging);
+
+        let verified = validate_database(&staging)?;
+        if !verified.valid {
+            return Err(format!("Staged restore failed validation: {}", verified.message));
+        }
+        Ok(verified)
+    })();
+
+    let verified = match stage_result {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_file(&staging);
+            remove_wal_sidecars(&staging);
+            return Err(err);
+        }
+    };
+
+    // Checkpoint and remove WAL sidecars on the live file before swapping.
+    if db_path.is_file() {
+        if let Ok(live) = Connection::open(db_path) {
+            let _ = live.busy_timeout(Duration::from_millis(5000));
+            let _ = live.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+    let old_tmp = PathBuf::from(format!("{}.restore-old", db_path.display()));
+    let _ = fs::remove_file(&old_tmp);
+    remove_wal_sidecars(db_path);
+
+    if db_path.exists() {
+        if let Err(err) = fs::rename(db_path, &old_tmp) {
+            let _ = fs::remove_file(&staging);
+            return Err(format!("could not replace database file: {err}"));
+        }
+    }
+
+    if let Err(err) = fs::rename(&staging, db_path) {
+        if old_tmp.exists() {
+            let _ = fs::rename(&old_tmp, db_path);
+        }
+        let _ = fs::remove_file(&staging);
+        return Err(format!("could not move restored database into place: {err}"));
+    }
+
+    let _ = fs::remove_file(&old_tmp);
+    remove_wal_sidecars(db_path);
+
+    // Re-open once in WAL mode so subsequent connections see a clean WAL db.
+    let live_conn = open(db_path).map_err(|e| format!("reopen restored db: {e}"))?;
+    drop(live_conn);
+
+    Ok(RestoreReport {
+        restored_from: backup_path.display().to_string(),
+        safety_backup,
+        schema_version: verified.schema_version,
+        table_counts: verified.table_counts,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
@@ -923,5 +1309,112 @@ mod tests {
             fs::read_to_string(new_dir.join(CONFIG_FILE)).unwrap(),
             r#"{"model_path":"keep me"}"#
         );
+    }
+
+    #[test]
+    fn create_backup_and_validate_database_with_live_wal() {
+        let dir = unique_temp_dir("backup-wal");
+        let db_path = dir.join(DB_FILE);
+        initialize(&db_path).expect("init");
+
+        // Keep an open WAL writer while backing up.
+        let writer = open(&db_path).expect("open writer");
+        writer
+            .execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at)
+                 VALUES ('manual', 'test', 'WAL Note', 'visible in backup', datetime('now'))",
+                [],
+            )
+            .expect("insert note");
+
+        let report = create_backup(&db_path, None).expect("backup with live WAL");
+        let backup_path = PathBuf::from(&report.path);
+        assert!(backup_path.is_file());
+        assert_eq!(report.schema_version, latest_version());
+
+        let validation = validate_database(&backup_path).expect("validate backup");
+        assert!(validation.valid);
+        assert_eq!(validation.integrity, "ok");
+        let notes_count = validation
+            .table_counts
+            .iter()
+            .find(|t| t.table == "notes")
+            .expect("notes count")
+            .count;
+        assert_eq!(notes_count, 1);
+
+        let listed = list_backups(&dir);
+        assert_eq!(listed.len(), 1);
+
+        drop(writer);
+
+        let bad = dir.join("corrupt.db");
+        fs::write(&bad, b"corrupt bytes").unwrap();
+        assert!(validate_database(&bad).is_err());
+    }
+
+    #[test]
+    fn restore_backup_preserves_safety_backup_and_rejects_corrupt_files() {
+        let dir = unique_temp_dir("restore-safe");
+        let db_path = dir.join(DB_FILE);
+        initialize(&db_path).expect("init");
+
+        {
+            let conn = open(&db_path).expect("open");
+            conn.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at)
+                 VALUES ('manual', 'test', 'Snapshot 1', 'original', datetime('now'))",
+                [],
+            )
+            .unwrap();
+        }
+
+        let snap = create_backup(&db_path, None).expect("snapshot 1");
+        let snap_path = PathBuf::from(&snap.path);
+
+        // Mutate live database after snapshot.
+        {
+            let conn = open(&db_path).expect("open");
+            conn.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at)
+                 VALUES ('manual', 'test', 'Post-snapshot', 'later', datetime('now'))",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Corrupt restore candidate must be rejected without touching live DB.
+        let corrupt = dir.join("bad-backup.db");
+        fs::write(&corrupt, b"not a database").unwrap();
+        assert!(restore_backup(&db_path, &corrupt).is_err());
+        {
+            let conn = open(&db_path).expect("open");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 2, "live DB untouched after rejected restore");
+        }
+
+        // Valid restore replaces live DB with snapshot 1 and keeps a pre-restore safety backup.
+        let restored = restore_backup(&db_path, &snap_path).expect("restore snapshot 1");
+        let safety = PathBuf::from(restored.safety_backup.expect("safety backup created"));
+        assert!(safety.is_file());
+
+        let conn = open(&db_path).expect("open restored");
+        let titles: Vec<String> = conn
+            .prepare("SELECT title FROM notes")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(titles, vec!["Snapshot 1"]);
+
+        // Safety backup still holds both notes from before restore.
+        let safety_conn = open(&safety).expect("open safety backup");
+        let safety_count: i64 = safety_conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(safety_count, 2);
     }
 }

@@ -1491,6 +1491,728 @@ fn startup_status() -> Result<StartupStatus, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2: Todos, Rewards/XP, Preferences, Backup/Restore, and Exports
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct TodoItem {
+    id: String,
+    text: String,
+    done: bool,
+    priority: String,
+    created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct OperatorState {
+    xp: i64,
+    visit_days: Vec<String>,
+    debrief_reason: String,
+    debrief_result: Option<Value>,
+    localstorage_migrated: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct UserPreferences {
+    currency: String,
+    timezone: String,
+    sound_enabled: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct ClientState {
+    todos: Vec<TodoItem>,
+    operator: OperatorState,
+    preferences: UserPreferences,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct LocalStorageMigrationPayload {
+    #[serde(default)]
+    todos: Vec<TodoItem>,
+    xp: Option<i64>,
+    #[serde(default)]
+    visit_days: Vec<String>,
+    currency: Option<String>,
+    sound_enabled: Option<bool>,
+    debrief_reason: Option<String>,
+    debrief_result: Option<Value>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct ExportReport {
+    format: String,
+    path: String,
+    record_count: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct CsvExportReport {
+    directory: String,
+    files: Vec<String>,
+    total_rows: usize,
+}
+
+fn normalize_priority(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => "high",
+        "low" => "low",
+        _ => "med",
+    }
+}
+
+fn normalize_currency(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "USD" => Ok("USD"),
+        "INR" => Ok("INR"),
+        other => Err(format!("Unsupported currency `{other}` (expected USD or INR).")),
+    }
+}
+
+fn normalize_timezone(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        return Ok("local".to_string());
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+    {
+        return Err("Timezone contains invalid characters.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn query_todos(conn: &Connection) -> rusqlite::Result<Vec<TodoItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, text, done, priority, created_at
+         FROM todos
+         ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(TodoItem {
+            id: row.get(0)?,
+            text: row.get(1)?,
+            done: row.get::<_, i64>(2)? != 0,
+            priority: row.get(3)?,
+            created_at: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn parse_visit_days(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn merge_visit_days(existing: Vec<String>, incoming: Vec<String>) -> Vec<String> {
+    let mut set: HashSet<String> = existing
+        .into_iter()
+        .chain(incoming)
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 10 && s.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .collect();
+    let mut sorted: Vec<String> = set.drain().collect();
+    sorted.sort();
+    if sorted.len() > 90 {
+        sorted = sorted.split_off(sorted.len() - 90);
+    }
+    sorted
+}
+
+fn query_operator_state(conn: &Connection) -> rusqlite::Result<OperatorState> {
+    conn.query_row(
+        "SELECT xp, visit_days, debrief_reason, debrief_result, localstorage_migrated
+         FROM operator_state WHERE id = 1",
+        [],
+        |row| {
+            let days_raw: String = row.get(1)?;
+            let result_raw: Option<String> = row.get(3)?;
+            let debrief_result = result_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            Ok(OperatorState {
+                xp: row.get(0)?,
+                visit_days: parse_visit_days(&days_raw),
+                debrief_reason: row.get(2)?,
+                debrief_result,
+                localstorage_migrated: row.get::<_, i64>(4)? != 0,
+            })
+        },
+    )
+}
+
+fn query_preferences(conn: &Connection) -> rusqlite::Result<UserPreferences> {
+    conn.query_row(
+        "SELECT currency, timezone, sound_enabled FROM user_preferences WHERE id = 1",
+        [],
+        |row| {
+            Ok(UserPreferences {
+                currency: row.get(0)?,
+                timezone: row.get(1)?,
+                sound_enabled: row.get::<_, i64>(2)? != 0,
+            })
+        },
+    )
+}
+
+fn load_client_state(conn: &Connection) -> rusqlite::Result<ClientState> {
+    Ok(ClientState {
+        todos: query_todos(conn)?,
+        operator: query_operator_state(conn)?,
+        preferences: query_preferences(conn)?,
+    })
+}
+
+fn apply_local_storage_migration(
+    conn: &Connection,
+    payload: LocalStorageMigrationPayload,
+) -> Result<ClientState, String> {
+    db::with_immediate_tx(conn, |tx| {
+        let current_op = query_operator_state(tx)?;
+        if current_op.localstorage_migrated {
+            return load_client_state(tx);
+        }
+
+        for item in &payload.todos {
+            let text = item.text.trim();
+            if item.id.trim().is_empty() || text.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO todos (id, text, done, priority, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    item.id.trim(),
+                    text,
+                    if item.done { 1 } else { 0 },
+                    normalize_priority(&item.priority),
+                    item.created_at
+                ],
+            )?;
+        }
+
+        let merged_xp = payload
+            .xp
+            .filter(|v| *v >= 0)
+            .map(|v| current_op.xp.max(v))
+            .unwrap_or(current_op.xp);
+        let merged_days = merge_visit_days(current_op.visit_days, payload.visit_days);
+        let days_json = serde_json::to_string(&merged_days).unwrap_or_else(|_| "[]".into());
+
+        let reason = if current_op.debrief_reason.is_empty() {
+            payload.debrief_reason.unwrap_or_default()
+        } else {
+            current_op.debrief_reason
+        };
+        let result_json = if current_op.debrief_result.is_some() {
+            current_op
+                .debrief_result
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+        } else {
+            payload
+                .debrief_result
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok())
+        };
+
+        tx.execute(
+            "UPDATE operator_state
+             SET xp = ?1,
+                 visit_days = ?2,
+                 debrief_reason = ?3,
+                 debrief_result = ?4,
+                 localstorage_migrated = 1,
+                 updated_at = datetime('now')
+             WHERE id = 1",
+            params![merged_xp, days_json, reason, result_json],
+        )?;
+
+        if let Some(curr) = payload.currency.as_deref() {
+            if let Ok(norm) = normalize_currency(curr) {
+                tx.execute(
+                    "UPDATE user_preferences SET currency = ?1, updated_at = datetime('now') WHERE id = 1",
+                    params![norm],
+                )?;
+            }
+        }
+        if let Some(sound) = payload.sound_enabled {
+            tx.execute(
+                "UPDATE user_preferences SET sound_enabled = ?1, updated_at = datetime('now') WHERE id = 1",
+                params![if sound { 1 } else { 0 }],
+            )?;
+        }
+
+        load_client_state(tx)
+    })
+}
+
+#[tauri::command]
+fn get_client_state() -> Result<ClientState, String> {
+    with_conn(load_client_state)
+}
+
+#[tauri::command]
+fn migrate_local_storage(payload: LocalStorageMigrationPayload) -> Result<ClientState, String> {
+    let ready = ensure_ready()?;
+    let conn = db::open(&ready.database)
+        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    apply_local_storage_migration(&conn, payload)
+}
+
+#[tauri::command]
+fn add_todo(id: String, text: String, priority: String, created_at: i64) -> Result<Vec<TodoItem>, String> {
+    let trimmed = text.trim().to_string();
+    let id = id.trim().to_string();
+    if id.is_empty() || trimmed.is_empty() {
+        return Err("Todo id and text cannot be empty.".into());
+    }
+    let norm_priority = normalize_priority(&priority);
+    with_conn(|conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO todos (id, text, done, priority, created_at)
+             VALUES (?1, ?2, 0, ?3, ?4)",
+            params![id, trimmed, norm_priority, created_at],
+        )?;
+        query_todos(conn)
+    })
+}
+
+#[tauri::command]
+fn toggle_todo(id: String) -> Result<Vec<TodoItem>, String> {
+    with_conn(|conn| {
+        conn.execute(
+            "UPDATE todos SET done = CASE WHEN done = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![id.trim()],
+        )?;
+        query_todos(conn)
+    })
+}
+
+#[tauri::command]
+fn delete_todo(id: String) -> Result<Vec<TodoItem>, String> {
+    with_conn(|conn| {
+        conn.execute("DELETE FROM todos WHERE id = ?1", params![id.trim()])?;
+        query_todos(conn)
+    })
+}
+
+#[tauri::command]
+fn add_xp(delta: i64) -> Result<OperatorState, String> {
+    if delta <= 0 {
+        return with_conn(query_operator_state);
+    }
+    let ready = ensure_ready()?;
+    let conn = db::open(&ready.database)
+        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute(
+            "UPDATE operator_state SET xp = MAX(0, xp + ?1), updated_at = datetime('now') WHERE id = 1",
+            params![delta],
+        )?;
+        query_operator_state(tx)
+    })
+}
+
+#[tauri::command]
+fn register_visit(day: String) -> Result<OperatorState, String> {
+    let ready = ensure_ready()?;
+    let conn = db::open(&ready.database)
+        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    db::with_immediate_tx(&conn, |tx| {
+        let current = query_operator_state(tx)?;
+        let merged = merge_visit_days(current.visit_days, vec![day]);
+        let json_days = serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into());
+        tx.execute(
+            "UPDATE operator_state SET visit_days = ?1, updated_at = datetime('now') WHERE id = 1",
+            params![json_days],
+        )?;
+        query_operator_state(tx)
+    })
+}
+
+#[tauri::command]
+fn save_debrief(reason: String, result: Option<Value>) -> Result<OperatorState, String> {
+    let ready = ensure_ready()?;
+    let conn = db::open(&ready.database)
+        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let result_json = result.as_ref().and_then(|v| serde_json::to_string(v).ok());
+    db::with_immediate_tx(&conn, |tx| {
+        if result_json.is_some() {
+            tx.execute(
+                "UPDATE operator_state
+                 SET debrief_reason = ?1, debrief_result = ?2, updated_at = datetime('now')
+                 WHERE id = 1",
+                params![reason, result_json],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE operator_state
+                 SET debrief_reason = ?1, updated_at = datetime('now')
+                 WHERE id = 1",
+                params![reason],
+            )?;
+        }
+        query_operator_state(tx)
+    })
+}
+
+#[tauri::command]
+fn update_preferences(
+    currency: Option<String>,
+    timezone: Option<String>,
+    sound_enabled: Option<bool>,
+) -> Result<UserPreferences, String> {
+    let norm_curr = currency.as_deref().map(normalize_currency).transpose()?;
+    let norm_tz = timezone.as_deref().map(normalize_timezone).transpose()?;
+    let ready = ensure_ready()?;
+    let conn = db::open(&ready.database)
+        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    db::with_immediate_tx(&conn, |tx| {
+        if let Some(c) = norm_curr {
+            tx.execute(
+                "UPDATE user_preferences SET currency = ?1, updated_at = datetime('now') WHERE id = 1",
+                params![c],
+            )?;
+        }
+        if let Some(tz) = &norm_tz {
+            tx.execute(
+                "UPDATE user_preferences SET timezone = ?1, updated_at = datetime('now') WHERE id = 1",
+                params![tz],
+            )?;
+        }
+        if let Some(sound) = sound_enabled {
+            tx.execute(
+                "UPDATE user_preferences SET sound_enabled = ?1, updated_at = datetime('now') WHERE id = 1",
+                params![if sound { 1 } else { 0 }],
+            )?;
+        }
+        query_preferences(tx)
+    })
+}
+
+#[tauri::command]
+fn validate_database() -> Result<db::ValidationReport, String> {
+    let ready = ensure_ready()?;
+    db::validate_database(&ready.database)
+}
+
+#[tauri::command]
+fn create_backup(dest_path: Option<String>) -> Result<db::BackupReport, String> {
+    let ready = ensure_ready()?;
+    let custom = dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    db::create_backup(&ready.database, custom.as_deref())
+}
+
+#[tauri::command]
+fn list_backups() -> Result<Vec<db::BackupEntry>, String> {
+    let ready = ensure_ready()?;
+    Ok(db::list_backups(&ready.data_dir))
+}
+
+#[tauri::command]
+fn restore_backup(backup_path: String) -> Result<db::RestoreReport, String> {
+    let ready = ensure_ready()?;
+    db::restore_backup(&ready.database, Path::new(backup_path.trim()))
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+fn unix_stamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, String> {
+    let schema_ver = db::schema_version(conn).map_err(|e| e.to_string())?;
+    let exported_at: String = conn
+        .query_row("SELECT datetime('now')", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let preferences = query_preferences(conn).map_err(|e| e.to_string())?;
+    let operator = query_operator_state(conn).map_err(|e| e.to_string())?;
+    let todos = query_todos(conn).map_err(|e| e.to_string())?;
+
+    let platforms = {
+        let mut stmt = conn
+            .prepare("SELECT id, status, last_checked_at, next_action, blocker FROM platforms ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "status": r.get::<_, String>(1)?,
+                    "lastCheckedAt": r.get::<_, Option<String>>(2)?,
+                    "nextAction": r.get::<_, Option<String>>(3)?,
+                    "blocker": r.get::<_, Option<String>>(4)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let work_sessions = {
+        let mut stmt = conn
+            .prepare("SELECT id, platform_id, started_at, duration_mins, focus_mode, notes FROM work_sessions ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "platformId": r.get::<_, Option<String>>(1)?,
+                    "startedAt": r.get::<_, String>(2)?,
+                    "durationMins": r.get::<_, i64>(3)?,
+                    "focusMode": r.get::<_, i64>(4)? != 0,
+                    "notes": r.get::<_, Option<String>>(5)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let payouts = {
+        let mut stmt = conn
+            .prepare("SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "platformId": r.get::<_, Option<String>>(1)?,
+                    "paidAt": r.get::<_, String>(2)?,
+                    "amountUsd": r.get::<_, f64>(3)?,
+                    "settledInr": r.get::<_, Option<f64>>(4)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let pipeline_logs = {
+        let mut stmt = conn
+            .prepare("SELECT log_date, metric, count FROM pipeline_logs ORDER BY log_date, metric")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "logDate": r.get::<_, String>(0)?,
+                    "metric": r.get::<_, String>(1)?,
+                    "count": r.get::<_, i64>(2)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let daily_targets = {
+        let mut stmt = conn
+            .prepare("SELECT metric, target FROM daily_targets ORDER BY metric")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "metric": r.get::<_, String>(0)?,
+                    "target": r.get::<_, i64>(1)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let weekly_schedule = load_schedule(conn).map_err(|e| e.to_string())?;
+    let notes = {
+        let mut stmt = conn
+            .prepare(&format!("SELECT {NOTE_COLS} FROM notes n ORDER BY n.id"))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], map_note)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let record_count = platforms.len()
+        + work_sessions.len()
+        + payouts.len()
+        + pipeline_logs.len()
+        + daily_targets.len()
+        + weekly_schedule.len()
+        + notes.len()
+        + todos.len();
+
+    let doc = json!({
+        "app": "Vantage",
+        "exportedAt": exported_at,
+        "schemaVersion": schema_ver,
+        "preferences": preferences,
+        "operatorState": operator,
+        "platforms": platforms,
+        "workSessions": work_sessions,
+        "payouts": payouts,
+        "pipelineLogs": pipeline_logs,
+        "dailyTargets": daily_targets,
+        "weeklySchedule": weekly_schedule,
+        "notes": notes,
+        "todos": todos,
+    });
+
+    let serialized = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    write_atomic(dest, &serialized)?;
+
+    Ok(ExportReport {
+        format: "json".into(),
+        path: dest.display().to_string(),
+        record_count,
+    })
+}
+
+fn export_csv_to_dir(conn: &Connection, dir: &Path) -> Result<CsvExportReport, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut files = Vec::new();
+    let mut total_rows = 0usize;
+
+    let specs: [(&str, &str, &[&str]); 6] = [
+        (
+            "platforms.csv",
+            "SELECT id, status, COALESCE(last_checked_at,''), COALESCE(next_action,''), COALESCE(blocker,'') FROM platforms ORDER BY id",
+            &["id", "status", "last_checked_at", "next_action", "blocker"],
+        ),
+        (
+            "work_sessions.csv",
+            "SELECT id, COALESCE(platform_id,''), started_at, duration_mins, focus_mode, COALESCE(notes,'') FROM work_sessions ORDER BY id",
+            &["id", "platform_id", "started_at", "duration_mins", "focus_mode", "notes"],
+        ),
+        (
+            "payouts.csv",
+            "SELECT id, COALESCE(platform_id,''), paid_at, amount_usd, COALESCE(CAST(settled_inr AS TEXT),'') FROM payouts ORDER BY id",
+            &["id", "platform_id", "paid_at", "amount_usd", "settled_inr"],
+        ),
+        (
+            "pipeline_logs.csv",
+            "SELECT log_date, metric, count FROM pipeline_logs ORDER BY log_date, metric",
+            &["log_date", "metric", "count"],
+        ),
+        (
+            "notes.csv",
+            "SELECT id, note_type, source, COALESCE(platform_id,''), COALESCE(CAST(session_id AS TEXT),''), title, body_md, created_at FROM notes ORDER BY id",
+            &["id", "note_type", "source", "platform_id", "session_id", "title", "body_md", "created_at"],
+        ),
+        (
+            "todos.csv",
+            "SELECT id, text, done, priority, created_at FROM todos ORDER BY created_at DESC",
+            &["id", "text", "done", "priority", "created_at"],
+        ),
+    ];
+
+    for (filename, sql, headers) in specs {
+        let mut lines = Vec::new();
+        lines.push(headers.iter().map(|h| csv_escape(h)).collect::<Vec<_>>().join(","));
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let col_count = headers.len();
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let mut cells = Vec::with_capacity(col_count);
+            for idx in 0..col_count {
+                let val = match row.get_ref(idx).map_err(|e| e.to_string())? {
+                    rusqlite::types::ValueRef::Null => String::new(),
+                    rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+                    rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        String::from_utf8_lossy(bytes).into_owned()
+                    }
+                    rusqlite::types::ValueRef::Blob(_) => String::new(),
+                };
+                cells.push(csv_escape(&val));
+            }
+            lines.push(cells.join(","));
+            total_rows += 1;
+        }
+        let target = dir.join(filename);
+        write_atomic(&target, &(lines.join("\n") + "\n"))?;
+        files.push(target.display().to_string());
+    }
+
+    Ok(CsvExportReport {
+        directory: dir.display().to_string(),
+        files,
+        total_rows,
+    })
+}
+
+#[tauri::command]
+fn export_json(dest_path: Option<String>) -> Result<ExportReport, String> {
+    let ready = ensure_ready()?;
+    let target = match dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PathBuf::from(p),
+        None => ready
+            .data_dir
+            .join("exports")
+            .join(format!("vantage-export-{}.json", unix_stamp())),
+    };
+    let conn = db::open(&ready.database)
+        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    export_json_to_path(&conn, &target)
+}
+
+#[tauri::command]
+fn export_csv(dest_dir: Option<String>) -> Result<CsvExportReport, String> {
+    let ready = ensure_ready()?;
+    let target = match dest_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PathBuf::from(p),
+        None => ready
+            .data_dir
+            .join("exports")
+            .join(format!("vantage-csv-{}", unix_stamp())),
+    };
+    let conn = db::open(&ready.database)
+        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    export_csv_to_dir(&conn, &target)
+}
+
+// ---------------------------------------------------------------------------
 // App entry
 // ---------------------------------------------------------------------------
 
@@ -1530,7 +2252,22 @@ pub fn run() {
             update_schedule,
             list_notes,
             run_evening_review,
-            evaluate_week_reason
+            evaluate_week_reason,
+            get_client_state,
+            migrate_local_storage,
+            add_todo,
+            toggle_todo,
+            delete_todo,
+            add_xp,
+            register_visit,
+            save_debrief,
+            update_preferences,
+            validate_database,
+            create_backup,
+            list_backups,
+            restore_backup,
+            export_json,
+            export_csv
         ])
         .run(tauri::generate_context!())
         .expect("error while running Vantage");
@@ -1831,5 +2568,138 @@ mod tests {
         let dashboard = load_dashboard(&conn).expect("dashboard from python's database");
         assert_eq!(dashboard.schedule.len(), 7);
         assert_eq!(dashboard.platforms.len(), 6);
+    }
+
+    #[test]
+    fn localstorage_migration_is_idempotent_and_preserves_progress() {
+        let dir = db::unique_temp_dir("ls-migrate");
+        let db_path = dir.join(db::DB_FILE);
+        db::initialize(&db_path).expect("init");
+        let conn = db::open(&db_path).expect("open");
+
+        let first = apply_local_storage_migration(
+            &conn,
+            LocalStorageMigrationPayload {
+                todos: vec![TodoItem {
+                    id: "t-1".into(),
+                    text: "Ship Phase 2".into(),
+                    done: true,
+                    priority: "high".into(),
+                    created_at: 1700000000000,
+                }],
+                xp: Some(4250),
+                visit_days: vec!["2026-12-07".into(), "2026-12-08".into()],
+                currency: Some("INR".into()),
+                sound_enabled: Some(false),
+                debrief_reason: Some("Shipped backup and restore".into()),
+                debrief_result: Some(json!({
+                    "week": "2026-12-07",
+                    "points": 800,
+                    "verdict": "Solid",
+                    "breakdown": ["Backup works"]
+                })),
+            },
+        )
+        .expect("first migration");
+
+        assert_eq!(first.todos.len(), 1);
+        assert_eq!(first.todos[0].text, "Ship Phase 2");
+        assert!(first.todos[0].done);
+        assert_eq!(first.operator.xp, 4250);
+        assert_eq!(first.operator.visit_days.len(), 2);
+        assert!(first.operator.localstorage_migrated);
+        assert_eq!(first.preferences.currency, "INR");
+        assert!(!first.preferences.sound_enabled);
+
+        // Second call with lower XP / different currency must not overwrite migrated state.
+        let second = apply_local_storage_migration(
+            &conn,
+            LocalStorageMigrationPayload {
+                todos: vec![TodoItem {
+                    id: "t-2".into(),
+                    text: "Should be ignored".into(),
+                    done: false,
+                    priority: "low".into(),
+                    created_at: 1700000000001,
+                }],
+                xp: Some(10),
+                visit_days: vec!["2026-01-01".into()],
+                currency: Some("USD".into()),
+                sound_enabled: Some(true),
+                debrief_reason: Some("Reset".into()),
+                debrief_result: None,
+            },
+        )
+        .expect("second migration is a no-op");
+
+        assert_eq!(second.todos.len(), 1);
+        assert_eq!(second.operator.xp, 4250);
+        assert_eq!(second.preferences.currency, "INR");
+    }
+
+    #[test]
+    fn csv_and_json_exports_include_all_tables_and_escape_properly() {
+        let dir = db::unique_temp_dir("exports");
+        let db_path = dir.join(db::DB_FILE);
+        db::initialize(&db_path).expect("init");
+        let conn = db::open(&db_path).expect("open");
+
+        insert_note(
+            &conn,
+            "manual",
+            "test",
+            "Quote, \"Comma\" & Line",
+            "line1\nline2, \"quoted\"",
+            Some("outlier"),
+            None,
+        )
+        .expect("insert note");
+        conn.execute(
+            "INSERT INTO todos (id, text, done, priority, created_at) VALUES ('t1', 'Check, \"CSV\"', 0, 'high', 100)",
+            [],
+        )
+        .unwrap();
+
+        let json_path = dir.join("export.json");
+        let json_rep = export_json_to_path(&conn, &json_path).expect("json export");
+        assert!(json_rep.record_count > 0);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(parsed["app"], "Vantage");
+        assert_eq!(parsed["todos"][0]["id"], "t1");
+        assert_eq!(parsed["notes"][0]["title"], "Quote, \"Comma\" & Line");
+
+        let csv_dir = dir.join("csv");
+        let csv_rep = export_csv_to_dir(&conn, &csv_dir).expect("csv export");
+        assert_eq!(csv_rep.files.len(), 6);
+        let notes_csv = fs::read_to_string(csv_dir.join("notes.csv")).unwrap();
+        assert!(notes_csv.contains("\"Quote, \"\"Comma\"\" & Line\""));
+        assert!(notes_csv.contains("\"line1\nline2, \"\"quoted\"\"\""));
+        let todos_csv = fs::read_to_string(csv_dir.join("todos.csv")).unwrap();
+        assert!(todos_csv.contains("\"Check, \"\"CSV\"\"\""));
+    }
+
+    #[test]
+    fn preferences_and_todos_commands_persist_and_validate() {
+        let (_guard, _dir) = shared_data_dir();
+        let _ = ensure_ready().expect("ready");
+
+        let prefs = update_preferences(Some("INR".into()), Some("Asia/Kolkata".into()), Some(false))
+            .expect("update prefs");
+        assert_eq!(prefs.currency, "INR");
+        assert_eq!(prefs.timezone, "Asia/Kolkata");
+        assert!(!prefs.sound_enabled);
+
+        assert!(update_preferences(Some("EUR".into()), None, None).is_err());
+        assert!(update_preferences(None, Some("Bad TZ;drop".into()), None).is_err());
+
+        let todos = add_todo("todo-1".into(), "Verify SQLite".into(), "high".into(), 1234)
+            .expect("add todo");
+        assert!(todos.iter().any(|t| t.id == "todo-1" && !t.done));
+
+        let toggled = toggle_todo("todo-1".into()).expect("toggle todo");
+        assert!(toggled.iter().any(|t| t.id == "todo-1" && t.done));
+
+        let after_del = delete_todo("todo-1".into()).expect("delete todo");
+        assert!(!after_del.iter().any(|t| t.id == "todo-1"));
     }
 }

@@ -1,20 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText } from "./lib/api";
-import type { Dashboard, Note, NoteFilter, Toast } from "./lib/types";
+import type {
+  Dashboard,
+  DebriefResult,
+  Note,
+  NoteFilter,
+  Toast,
+  TodoItem,
+  UserPreferences,
+} from "./lib/types";
 import { longDate } from "./lib/format";
 import { dayPlatforms } from "./lib/schedule";
 import { audio } from "./lib/audio";
 import {
   CURRENCY_KEY,
   SOUND_KEY,
+  STREAK_KEY,
   XP_KEY,
   XP_PER_LEVEL,
+  isoDay,
   multiplierFor,
   readNumber,
   registerVisit,
   seedXp,
+  streakFromDays,
   type Currency,
 } from "./lib/cockpit";
+import { loadTodos as parseTodos, TODO_STORAGE_KEY } from "./lib/todos";
 import Ambient from "./components/Ambient";
 import CommandBar from "./components/CommandBar";
 import TodayBlock from "./components/TodayBlock";
@@ -23,11 +35,12 @@ import PlatformBoard from "./components/PlatformBoard";
 import NotFinished from "./components/NotFinished";
 import TodoList from "./components/TodoList";
 import NotesTimeline from "./components/NotesTimeline";
+import DataVaultModal from "./components/DataVaultModal";
 import { LogWorkModal, PayoutModal, QuickNoteModal } from "./components/Modals";
 import { Floaters, Toasts, type Floater } from "./components/ui";
 import { Spinner } from "./components/icons";
 
-type ModalKind = "work" | "payout" | "note" | null;
+type ModalKind = "work" | "payout" | "note" | "vault" | null;
 
 const UNFINISHED_STATUSES = new Set(["pending", "assessment"]);
 
@@ -57,15 +70,20 @@ export default function App() {
   const [fatal, setFatal] = useState<string | null>(null);
 
   const [currency, setCurrency] = useState<Currency>(readCurrency);
+  const [timezone, setTimezone] = useState<string>("local");
   const [sound, setSound] = useState(readSound);
   const [xp, setXp] = useState(() => readNumber(XP_KEY, 0));
   const [streak, setStreak] = useState(1);
   const [combo, setCombo] = useState(1);
   const [floaters, setFloaters] = useState<Floater[]>([]);
+  const [todos, setTodos] = useState<TodoItem[] | undefined>(undefined);
+  const [debriefReason, setDebriefReason] = useState<string | undefined>(undefined);
+  const [debriefResult, setDebriefResult] = useState<DebriefResult | null | undefined>(undefined);
 
   const hadStoredXp = useRef(localStorage.getItem(XP_KEY) !== null);
   const seeded = useRef(false);
   const lastLevel = useRef<number | null>(null);
+  const sqlHydrated = useRef(false);
 
   const notify = useCallback((message: string, tone: "ok" | "err") => {
     const id = Date.now() + Math.random();
@@ -106,9 +124,53 @@ export default function App() {
     })();
   }, [notify]);
 
-  useEffect(() => {
-    setStreak(registerVisit());
+  // One-time idempotent migration of localStorage todos/rewards/prefs into SQLite.
+  const hydrateClientState = useCallback(async () => {
+    try {
+      const legacyTodos = parseTodos(localStorage.getItem(TODO_STORAGE_KEY));
+      const rawDays = localStorage.getItem(STREAK_KEY);
+      let visitDays: string[] = [];
+      try {
+        const parsed = rawDays ? (JSON.parse(rawDays) as unknown) : [];
+        if (Array.isArray(parsed)) visitDays = parsed.filter((d): d is string => typeof d === "string");
+      } catch {
+        visitDays = [];
+      }
+      const rawDebriefResult = localStorage.getItem("vantage.debrief.result");
+      let debriefRes: DebriefResult | null = null;
+      try {
+        debriefRes = rawDebriefResult ? (JSON.parse(rawDebriefResult) as DebriefResult) : null;
+      } catch {
+        debriefRes = null;
+      }
+      const rawXp = localStorage.getItem(XP_KEY);
+      const state = await api.migrateLocalStorage({
+        todos: legacyTodos,
+        xp: rawXp !== null ? readNumber(XP_KEY, 0) : null,
+        visitDays,
+        currency: localStorage.getItem(CURRENCY_KEY) === "INR" ? "INR" : localStorage.getItem(CURRENCY_KEY) === "USD" ? "USD" : null,
+        soundEnabled: localStorage.getItem(SOUND_KEY) !== null ? localStorage.getItem(SOUND_KEY) !== "0" : null,
+        debriefReason: localStorage.getItem("vantage.debrief.reason"),
+        debriefResult: debriefRes,
+      });
+      const visited = await api.registerVisit(isoDay());
+      sqlHydrated.current = true;
+      setTodos(state.todos);
+      setXp(visited.xp);
+      setStreak(streakFromDays(visited.visitDays));
+      setDebriefReason(visited.debriefReason);
+      setDebriefResult(visited.debriefResult);
+      setCurrency(state.preferences.currency);
+      setTimezone(state.preferences.timezone);
+      setSound(state.preferences.soundEnabled);
+    } catch {
+      setStreak(registerVisit());
+    }
   }, []);
+
+  useEffect(() => {
+    void hydrateClientState();
+  }, [hydrateClientState]);
 
   useEffect(() => {
     audio.enabled = sound;
@@ -127,10 +189,16 @@ export default function App() {
   useEffect(() => {
     if (!data || seeded.current) return;
     seeded.current = true;
-    if (!hadStoredXp.current) {
-      setXp(seedXp(data));
+    if (!hadStoredXp.current && xp === 0) {
+      const initial = seedXp(data);
+      if (initial > 0) {
+        setXp(initial);
+        if (sqlHydrated.current) {
+          void api.addXp(initial).catch(() => {});
+        }
+      }
     }
-  }, [data]);
+  }, [data, xp]);
 
   const multiplier = multiplierFor(streak);
   const level = Math.floor(xp / XP_PER_LEVEL) + 1;
@@ -153,6 +221,9 @@ export default function App() {
       if (!Number.isFinite(base) || base <= 0) return;
       const amount = Math.max(1, Math.round(base * multiplier));
       setXp((current) => current + amount);
+      if (sqlHydrated.current) {
+        void api.addXp(amount).then((op) => setXp(op.xp)).catch(() => {});
+      }
       const id = Date.now() + Math.random();
       setFloaters((current) => [
         ...current.slice(-6),
@@ -291,7 +362,13 @@ export default function App() {
 
   const toggleCurrency = useCallback(() => {
     audio.click();
-    setCurrency((current) => (current === "USD" ? "INR" : "USD"));
+    setCurrency((current) => {
+      const next: Currency = current === "USD" ? "INR" : "USD";
+      if (sqlHydrated.current) {
+        void api.updatePreferences({ currency: next }).catch(() => {});
+      }
+      return next;
+    });
   }, []);
 
   const toggleSound = useCallback(() => {
@@ -299,6 +376,9 @@ export default function App() {
     setSound(next);
     audio.enabled = next;
     if (next) audio.click();
+    if (sqlHydrated.current) {
+      void api.updatePreferences({ soundEnabled: next }).catch(() => {});
+    }
   }, [sound]);
 
   useEffect(() => {
@@ -397,6 +477,7 @@ export default function App() {
           onToggleCurrency={toggleCurrency}
           sound={sound}
           onToggleSound={toggleSound}
+          onOpenVault={() => setModal("vault")}
           onEarn={award}
         />
 
@@ -413,7 +494,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rotate-45 bg-cyan-400" />
               <h2 className="font-display text-xs font-bold uppercase tracking-widest text-cyan-300 sm:text-sm">
-                HIGH-VELOCITY OUTPUT ENGINES {"//"} {longDate(data.today).toUpperCase()}
+                HIGH-VELOCITY OUTPUT ENGINES {"//"} {longDate(data.today, timezone).toUpperCase()}
               </h2>
             </div>
             <div className="num flex items-center gap-3 font-mono text-xs text-slate-400">
@@ -445,6 +526,23 @@ export default function App() {
             <TodoList
               onComplete={(amount) => award(amount, window.innerWidth * 0.38, 220, "#00F0FF")}
               notify={notify}
+              externalTodos={todos}
+              onAddTodo={async (id, text, priority, createdAt) => {
+                setTodos(await api.addTodo(id, text, priority, createdAt));
+              }}
+              onToggleTodo={async (id) => {
+                setTodos(await api.toggleTodo(id));
+              }}
+              onDeleteTodo={async (id) => {
+                setTodos(await api.deleteTodo(id));
+              }}
+              externalDebriefReason={debriefReason}
+              externalDebriefResult={debriefResult}
+              onSaveDebrief={async (reason, res) => {
+                const op = await api.saveDebrief(reason, res);
+                setDebriefReason(op.debriefReason);
+                setDebriefResult(op.debriefResult);
+              }}
             />
           </div>
 
@@ -492,6 +590,22 @@ export default function App() {
           onEarn={award}
         />
       ) : null}
+      <DataVaultModal
+        open={modal === "vault"}
+        onClose={() => setModal(null)}
+        preferences={{ currency, timezone, soundEnabled: sound } as UserPreferences}
+        onSavePreferences={async (patch) => {
+          const updated = await api.updatePreferences(patch);
+          setCurrency(updated.currency);
+          setTimezone(updated.timezone);
+          setSound(updated.soundEnabled);
+        }}
+        onRestored={async () => {
+          await refresh();
+          await hydrateClientState();
+        }}
+        notify={notify}
+      />
 
       <Floaters items={floaters} />
       <Toasts toasts={toasts} />

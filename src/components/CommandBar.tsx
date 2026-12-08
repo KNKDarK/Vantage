@@ -30,6 +30,7 @@ type Props = {
   onToggleCurrency: () => void;
   sound: boolean;
   onToggleSound: () => void;
+  onOpenVault: () => void;
   onEarn: (base: number, x?: number, y?: number, color?: string) => void;
 };
 
@@ -48,6 +49,7 @@ export default function CommandBar({
   onToggleCurrency,
   sound,
   onToggleSound,
+  onOpenVault,
   onEarn,
 }: Props) {
   const platforms = data.platforms;
@@ -498,6 +500,18 @@ export default function CommandBar({
             >
               {reviewing ? <Spinner className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
               <span>{reviewing ? "SYNTHESIZING…" : "CO-PILOT LLM DEBRIEF"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                audio.click();
+                onOpenVault();
+              }}
+              className="cursor-pointer border border-cyan-400/35 bg-cyber-elevated px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider text-cyan-200 transition hover:border-cyan-400 hover:bg-slate-800"
+              title="Backups, Integrity, CSV/JSON Exports, Currency & Timezone"
+            >
+              VAULT &amp; PREFS
             </button>
           </div>
         </div>

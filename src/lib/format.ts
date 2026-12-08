@@ -31,7 +31,26 @@ export function parseTs(ts: string | null): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-export function relTime(ts: string | null): string {
+export function isValidTimezone(tz: string): boolean {
+  if (!tz || tz === "local") return true;
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatInTimezone(
+  date: Date,
+  options: Intl.DateTimeFormatOptions,
+  timezone?: string
+): string {
+  const tz = timezone && timezone !== "local" && isValidTimezone(timezone) ? timezone : undefined;
+  return date.toLocaleDateString(undefined, tz ? { ...options, timeZone: tz } : options);
+}
+
+export function relTime(ts: string | null, timezone?: string): string {
   const date = parseTs(ts);
   if (!date) return "never";
   const diffSecs = Math.floor((Date.now() - date.getTime()) / 1000);
@@ -39,17 +58,21 @@ export function relTime(ts: string | null): string {
   if (diffSecs < 3600) return `${Math.floor(diffSecs / 60)}m ago`;
   if (diffSecs < 86400) return `${Math.floor(diffSecs / 3600)}h ago`;
   if (diffSecs < 86400 * 7) return `${Math.floor(diffSecs / 86400)}d ago`;
-  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return formatInTimezone(date, { month: "short", day: "numeric" }, timezone);
 }
 
-export function longDate(iso: string): string {
+export function longDate(iso: string, timezone?: string): string {
   const date = parseTs(`${iso} 00:00:00`);
   if (!date) return iso;
-  return date.toLocaleDateString(undefined, {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-  });
+  return formatInTimezone(
+    date,
+    {
+      weekday: "long",
+      month: "long",
+      day: "numeric",
+    },
+    timezone
+  );
 }
 
 export function titleCase(id: string): string {

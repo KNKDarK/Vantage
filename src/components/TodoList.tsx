@@ -89,19 +89,45 @@ function readDebriefResult(): DebriefResult | null {
 export default function TodoList({
   onComplete,
   notify,
+  externalTodos,
+  onAddTodo,
+  onToggleTodo,
+  onDeleteTodo,
+  externalDebriefReason,
+  externalDebriefResult,
+  onSaveDebrief,
 }: {
   onComplete: (xp: number) => void;
   notify?: (message: string, tone: "ok" | "err") => void;
+  externalTodos?: Todo[];
+  onAddTodo?: (id: string, text: string, priority: Priority, createdAt: number) => Promise<void>;
+  onToggleTodo?: (id: string) => Promise<void>;
+  onDeleteTodo?: (id: string) => Promise<void>;
+  externalDebriefReason?: string;
+  externalDebriefResult?: DebriefResult | null;
+  onSaveDebrief?: (reason: string, result: DebriefResult | null) => Promise<void>;
 }) {
-  const [todos, setTodos] = useState<Todo[]>(() => parseTodos(localStorage.getItem(STORAGE_KEY)));
+  const [localTodos, setLocalTodos] = useState<Todo[]>(() =>
+    parseTodos(localStorage.getItem(STORAGE_KEY))
+  );
+  const todos = externalTodos ?? localTodos;
   const [draft, setDraft] = useState("");
   const [priority, setPriority] = useState<Priority>("med");
   const [filter, setFilter] = useState<Filter>("all");
-  const [debrief, setDebrief] = useState(() => localStorage.getItem(DEBRIEF_REASON_KEY) ?? "");
-  const [result, setResult] = useState<DebriefResult | null>(readDebriefResult);
+  const [debrief, setDebrief] = useState(
+    () => externalDebriefReason ?? localStorage.getItem(DEBRIEF_REASON_KEY) ?? ""
+  );
+  const [localResult, setLocalResult] = useState<DebriefResult | null>(readDebriefResult);
+  const result = externalDebriefResult !== undefined ? externalDebriefResult : localResult;
   const [scoring, setScoring] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const sunday = isSunday(now);
+
+  useEffect(() => {
+    if (externalDebriefReason !== undefined) {
+      setDebrief(externalDebriefReason);
+    }
+  }, [externalDebriefReason]);
 
   // Re-read the clock so the Sunday lock flips over midnight without a restart.
   useEffect(() => {
@@ -124,23 +150,41 @@ export default function TodoList({
   }, [debrief]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, saveTodos(todos));
-  }, [todos]);
+    if (!externalTodos) {
+      localStorage.setItem(STORAGE_KEY, saveTodos(localTodos));
+    }
+  }, [externalTodos, localTodos]);
 
   function add() {
-    setTodos((prev) => addTodo(prev, draft, priority, crypto.randomUUID(), Date.now()));
-    if (draft.trim()) setDraft("");
+    const trimmed = draft.trim();
+    if (!trimmed) return;
+    const id = crypto.randomUUID();
+    const createdAt = Date.now();
+    setDraft("");
+    if (onAddTodo) {
+      void onAddTodo(id, trimmed, priority, createdAt);
+    } else {
+      setLocalTodos((prev) => addTodo(prev, trimmed, priority, id, createdAt));
+    }
   }
 
   function toggle(id: string) {
     const target = todos.find((todo) => todo.id === id);
     if (!target) return;
     if (!target.done) onComplete(TIERS[target.priority].xp);
-    setTodos((prev) => toggleTodo(prev, id));
+    if (onToggleTodo) {
+      void onToggleTodo(id);
+    } else {
+      setLocalTodos((prev) => toggleTodo(prev, id));
+    }
   }
 
   function remove(id: string) {
-    setTodos((prev) => removeTodo(prev, id));
+    if (onDeleteTodo) {
+      void onDeleteTodo(id);
+    } else {
+      setLocalTodos((prev) => removeTodo(prev, id));
+    }
   }
 
   async function scoreWeek() {
@@ -157,7 +201,11 @@ export default function TodoList({
         verdict: graded.verdict,
         breakdown: graded.breakdown,
       };
-      setResult(scored);
+      if (onSaveDebrief) {
+        await onSaveDebrief(debrief, scored);
+      } else {
+        setLocalResult(scored);
+      }
       localStorage.setItem(DEBRIEF_RESULT_KEY, JSON.stringify(scored));
       if (alreadyBanked) {
         notify?.(`Debrief re-scored at ${graded.points} XP (already banked this week).`, "ok");

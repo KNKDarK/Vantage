@@ -1,0 +1,36 @@
+# Vantage Database & Migrations
+
+## Storage Location
+
+- **Windows**: `%LOCALAPPDATA%\Vantage\vantage.db`
+- **Linux / macOS**: `$XDG_DATA_HOME/Vantage/vantage.db` (fallback `~/.local/share/Vantage/vantage.db`)
+- **Overrides (for testing/portable use)**: `VANTAGE_DATA_DIR` and `VANTAGE_LEGACY_DATA_DIR`.
+
+Supporting folders inside `%LOCALAPPDATA%\Vantage\`:
+- `backups/`: Timestamped SQLite backups (`vantage-backup-<ts>.db` and `pre-restore-<ts>.db`).
+- `exports/`: Structured JSON (`vantage-export-<ts>.json`) and CSV (`vantage-csv-<ts>/`) exports.
+- `config.json`: Optional local AI and repository configuration.
+
+## Concurrency & Pragmas
+
+Both Rust (`db::open`) and Python (`me.get_db`) open SQLite with:
+- `PRAGMA journal_mode=WAL;`
+- `PRAGMA synchronous=NORMAL;`
+- `PRAGMA busy_timeout=5000;`
+- `PRAGMA foreign_keys=ON;`
+- `PRAGMA temp_store=MEMORY;`
+
+## Migration Framework
+
+`migrations/*.sql` is the single source of truth:
+- `0001_baseline.sql`: Core tables (`platforms`, `work_sessions`, `payouts`, `pipeline_logs`, `daily_targets`, `notes`), `notes_fts` (FTS5 virtual table + insert/delete/update triggers), and default platform/target rows.
+- `0002_platform_blocker.sql`: Adds `platforms.blocker`.
+- `0003_platform_rates_and_schedule.sql`: Creates `platform_rates` view, `weekly_schedule` table (Mon–Sun defaults), `app_meta` table, and `freelance`/`bugbounty` platform rows.
+- `0004_todos_rewards_and_preferences.sql`: Creates `todos`, `operator_state` (XP, `visit_days`, debrief state, `localstorage_migrated`), and `user_preferences` (`currency`, `timezone`, `sound_enabled`).
+
+Applied versions are tracked in `schema_migrations`. Pre-migration legacy databases (`%LOCALAPPDATA%\me\me.db`) are inspected and baselined at version 1 or 2 without replaying `0001_baseline.sql`; unrecognised databases are refused untouched.
+
+## Backup & Safe Restoration
+
+- **Backup**: Uses SQLite's online backup API (`rusqlite::backup::Backup` in Rust, `sqlite3.Connection.backup` in Python) so live `-wal`/`-shm` writes are included consistently, then verifies `PRAGMA integrity_check = ok` and matching row counts.
+- **Restore**: Validates the candidate backup (`PRAGMA integrity_check = ok` + required Vantage tables), creates a `pre-restore-<ts>.db` safety backup of the live database, migrates the staged copy to the latest schema version, clears stale WAL sidecars, and atomically swaps the database into place.

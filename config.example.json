@@ -1,0 +1,13 @@
+{
+  "llama_url": "http://127.0.0.1:8080/v1/chat/completions",
+  "llama_health_url": "http://127.0.0.1:8080/health",
+  "llama_server_bin": "",
+  "model_path": "",
+  "llama_extra_args": [
+    "--n-gpu-layers",
+    "12",
+    "--ctx-size",
+    "4096"
+  ],
+  "git_repos": []
+}

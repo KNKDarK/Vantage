@@ -1,83 +1,104 @@
 # Vantage
 
-Local-first Windows productivity and earnings tracker: React + TypeScript UI, a
-Rust/Tauri desktop shell, SQLite storage and a Python companion CLI (`me.py`).
-Both clients work on the same database.
+Vantage is a local-first Windows productivity and earnings tracker for independent workers (freelancing, AI-training platforms, job applications, bug-bounty learning, work sessions, payouts in USD/INR, todos, and optional local AI reviews).
 
-## First run
+It combines a **React + TypeScript** UI, a **Rust + Tauri v2** desktop backend, a shared **SQLite** database (`vantage.db`), and an optional **Python companion CLI** (`me.py`).
 
-Installing and launching the desktop app is enough. On first launch the backend
+## Key Features
 
-1. creates the data folder,
-2. imports an existing `%LOCALAPPDATA%\me\me.db` once (see below),
-3. creates `vantage.db` and applies every pending migration,
-4. writes `config.json` with local-AI fields left empty.
+- **Core desktop & CLI workflows**: 7-day weekly planning, focus timer, work-session logging, platform board & blockers, pipeline counters, USD/INR payout tracking, and FTS5-searchable notes/timeline.
+- **Data reliability**: WAL-safe SQLite backups, integrity validation (`PRAGMA integrity_check`), safe restoration with pre-restore safety backups, structured JSON export, and RFC-4180 CSV exports.
+- **Persistent state & preferences**: SQLite-backed todos, XP/level/streak rewards, weekly debriefs, currency (`USD`/`INR`), and timezone preferences (with automatic one-time migration from `localStorage`).
+- **Offline & zero-dependency runtime**: No Python, database setup, cloud account, or AI model is required to run the Windows desktop app.
 
-No Python, database setup or AI server is required for the dashboard, planning,
-platform tracking, work logging, payouts or notes.
+## First Run & Data Storage
 
-## Where data lives
+Launching the desktop app automatically:
+1. Creates `%LOCALAPPDATA%\Vantage\` (or `$XDG_DATA_HOME/Vantage/` on Linux/macOS).
+2. Imports `%LOCALAPPDATA%\me\me.db` and `config.json` once if present (using SQLite's online backup API, leaving the original untouched).
+3. Creates `vantage.db` and applies all pending migrations in `migrations/`.
+4. Writes a default `config.json` with local AI disabled (`llama_server_bin` and `model_path` empty).
 
-| What | Path |
+| Artifact | Default Windows Path |
 | --- | --- |
-| Data folder | `%LOCALAPPDATA%\Vantage\` |
-| Database | `%LOCALAPPDATA%\Vantage\vantage.db` |
-| Config | `%LOCALAPPDATA%\Vantage\config.json` |
-| Legacy folder (read once) | `%LOCALAPPDATA%\me\` |
+| Data directory | `%LOCALAPPDATA%\Vantage\` |
+| SQLite database | `%LOCALAPPDATA%\Vantage\vantage.db` |
+| Configuration | `%LOCALAPPDATA%\Vantage\config.json` |
+| Backups | `%LOCALAPPDATA%\Vantage\backups\` |
+| Exports | `%LOCALAPPDATA%\Vantage\exports\` |
 
-`me.py paths` prints the exact paths in use and the schema version. On
-non-Windows systems the same layout is used under `$XDG_DATA_HOME` (or
-`~/.local/share`). The folder is resolved from the OS data directory, never from
-the working directory.
-
-`VANTAGE_DATA_DIR` and `VANTAGE_LEGACY_DATA_DIR` override the two folders; the
-test suites use them to point both clients at temporary directories.
-
-## Migrations
-
-`migrations/*.sql` is the single source of truth. Rust embeds the files at
-compile time; Python reads them from disk. Applied versions are recorded in the
-`schema_migrations` table, each migration runs in a transaction, and the Rust
-test suite fails if the embedded copies drift from the files.
-
-Databases created before migrations existed have no history table, so they are
-*inspected* first: the legacy schema is baselined at the version it already
-satisfies (`platforms.blocker` marks version 2) and only later migrations run.
-An unrecognised database is refused untouched rather than overwritten.
-
-## Importing `%LOCALAPPDATA%\me`
-
-When `vantage.db` does not exist and `%LOCALAPPDATA%\me\me.db` does, the legacy
-database is copied with SQLite's online backup API (so live `-wal`/`-shm` data is
-included), upgraded, and verified (integrity check plus row counts) before the
-import is recorded in `app_meta`. A backup is written next to the original as
-`me.db.backup-<timestamp>`; the original database and `config.json` are never
-modified or deleted.
-
-If both database locations exist, neither is merged or replaced: the app keeps
-using the new one and reports the conflict.
-
-## Local AI (optional)
-
-AI features (evening digest, weekly debrief) call a local `llama-server` at
-`http://127.0.0.1:8080`. Set `llama_server_bin`, `model_path` (and optionally
-`llama_url`, `llama_health_url`, `llama_extra_args`, `git_repos`) in
-`config.json` to let Vantage launch it on demand. Nothing is downloaded and no
-cloud credentials are used. When the server, executable or model file is
-missing, only the AI command reports why; every other feature and CLI command
-keeps working.
+Override paths for testing or portable setups with `VANTAGE_DATA_DIR` and `VANTAGE_LEGACY_DATA_DIR`.
 
 ## Development
 
-```bash
+### Prerequisites
+
+- Node.js 22+ and npm
+- Rust (`cargo`, `rustc`) and Tauri v2 Windows prerequisites (MSVC + WebView2)
+- Python 3.10+ (optional, for `me.py` CLI and Python tests)
+
+### Commands
+
+```powershell
+# Install frontend dependencies
 npm install
-npm run tauri dev          # desktop app (initialises the database itself)
 
-npm test                   # frontend unit tests
-npm run build              # typecheck + bundle
+# Run the desktop app in development mode
+npm run tauri dev
 
-cd src-tauri && cargo test --lib
-
-PYTHONPATH=. py -3 tests/test_me.py
-py -3 me.py status         # CLI on the same database
+# Build production frontend & Tauri Windows installers (.msi / .exe)
+npm run build
+npm run tauri build
 ```
+
+### Verification & Tests
+
+```powershell
+# Frontend unit tests (Node test runner)
+npm test
+
+# TypeScript check + Vite bundle
+npm run build
+
+# Rust backend & integration tests
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# Python CLI & migration tests
+python -m unittest discover -s tests -v
+```
+
+## Python Companion CLI (`me.py`)
+
+`me.py` operates on the exact same `vantage.db` and `migrations/*.sql` schema:
+
+```powershell
+python me.py status
+python me.py paths
+python me.py validate
+python me.py backup
+python me.py export --format json
+python me.py export --format csv
+python me.py prefs --currency INR --timezone Asia/Kolkata
+python me.py todos list
+```
+
+## Optional Local AI Setup
+
+AI features (Evening Digest and Sunday Weekly Debrief) are completely optional. To enable them:
+1. Copy `config.example.json` to `%LOCALAPPDATA%\Vantage\config.json` (or edit the auto-created `config.json`).
+2. Set `llama_server_bin` to your local `llama-server.exe` path and `model_path` to a local `.gguf` model.
+3. By default, Vantage only contacts `http://127.0.0.1:8080`. When no server or model is configured, all non-AI features continue working normally.
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Database & Migrations](docs/DATABASE.md)
+- [Privacy & Data Ownership](docs/PRIVACY.md)
+- [Dependency License Audit](docs/LICENSE_AUDIT.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
+
+## License
+
+License selection is pending owner authorization (see [Dependency License Audit](docs/LICENSE_AUDIT.md)).

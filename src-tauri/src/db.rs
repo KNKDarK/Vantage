@@ -55,6 +55,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0006_onboarding_profile_and_goals",
         sql: include_str!("../../migrations/0006_onboarding_profile_and_goals.sql"),
     },
+    Migration {
+        version: 7,
+        name: "0007_operator_gate_and_workspace_matrix",
+        sql: include_str!("../../migrations/0007_operator_gate_and_workspace_matrix.sql"),
+    },
 ];
 
 /// Tables that identify a database as the legacy personal Vantage schema.

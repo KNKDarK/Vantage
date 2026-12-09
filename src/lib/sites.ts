@@ -20,7 +20,7 @@ const s = (
   role: SiteRole,
   board = false,
   popular = false
-): CatalogSite => ({ id, name, url, category, role, board, popular });
+): CatalogSite => ({ id, name, url, category, role, board, popular, targetRate: 0 });
 
 export const CATALOG: CatalogSite[] = [
   s("outlier", "Outlier", "https://outlier.ai", "ai-training", "work", true, true),
@@ -103,5 +103,5 @@ export function initials(name: string): string {
 }
 
 export function toWorkspaceSite(c: CatalogSite, role: SiteRole = c.role): WorkspaceSite {
-  return { id: c.id, name: c.name, url: c.url, category: c.category, role, board: c.board, custom: false };
+  return { id: c.id, name: c.name, url: c.url, category: c.category, role, board: c.board, custom: false, targetRate: 0 };
 }

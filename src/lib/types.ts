@@ -136,6 +136,8 @@ export type UserPreferences = {
 
 export type SiteCategory = "ai-training" | "freelancing" | "jobs" | "bug-bounty" | "learning" | "dev" | "general";
 export type SiteRole = "work" | "learn" | "distraction";
+export type WorkspaceCurrency = "USD" | "INR" | "EUR";
+export type EnergyMatrix = Record<string, number>;
 export type WorkspaceSite = {
   id: string;
   name: string;
@@ -144,11 +146,20 @@ export type WorkspaceSite = {
   role: SiteRole;
   board: boolean;
   custom: boolean;
+  targetRate: number;
 };
 export type WorkspaceState = {
   onboarded: boolean;
   focusAreas: SiteCategory[];
   sites: WorkspaceSite[];
+  currency: WorkspaceCurrency;
+  weeklyTargetHours: number;
+  energyMatrix: EnergyMatrix;
+};
+export type OperatorGate = {
+  displayName: string;
+  pinSalt: string | null;
+  pinVerifier: string | null;
 };
 
 export type ClientState = {

@@ -1,7 +1,19 @@
 {
   "name": "vantage",
-  "private": true,
+  "private": false,
   "version": "0.1.0",
+  "description": "Local-first Windows productivity and earnings tracker built with React, Tauri v2 and SQLite.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KNKDarK/Vantage.git"
+  },
+  "keywords": [
+    "tauri",
+    "desktop",
+    "productivity",
+    "sqlite",
+    "local-first"
+  ],
   "license": "MIT",
   "type": "module",
   "scripts": {

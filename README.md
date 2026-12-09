@@ -4,6 +4,16 @@ Vantage is a local-first Windows productivity and earnings tracker for independe
 
 It combines a **React + TypeScript** UI, a **Rust + Tauri v2** desktop backend, a shared **SQLite** database (`vantage.db`), and an optional **Python companion CLI** (`me.py`).
 
+## Screenshots
+
+<img src="screenshots/board-default.png" alt="Vantage dashboard with the focus timer, weekly allocation, pipeline counters, platform board, payout totals, notes and not-finished work" width="880">
+
+*Main dashboard: focus timer, weekly allocation, pipeline counters, platform board, earnings ledger, notes and unfinished work.*
+
+<img src="screenshots/week-expanded2.png" alt="Week plan panel with a focus topic, block minutes and percentage for each day of the week" width="880">
+
+*Week plan: set the focus topic and block minutes for each day of the week.*
+
 ## Key Features
 
 - **Core desktop & CLI workflows**: 7-day weekly planning, focus timer, work-session logging, platform board & blockers, pipeline counters, USD/INR payout tracking, and FTS5-searchable notes/timeline.

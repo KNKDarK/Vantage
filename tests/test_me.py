@@ -131,7 +131,7 @@ class MigrationTests(unittest.TestCase):
             me.init_db(conn)
             recorded = conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
             self.assertEqual(recorded, me.latest_schema_version())
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 0)
         finally:
             conn.close()
 
@@ -207,7 +207,7 @@ class StoragePathTests(unittest.TestCase):
                     self.assertTrue(me.db_path().is_file())
                     self.assertTrue(str(me.db_path()).endswith("vantage.db"))
                     self.assertEqual(
-                        conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 6
+                        conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 0
                     )
                 finally:
                     conn.close()
@@ -224,7 +224,7 @@ class FreshInstallTests(unittest.TestCase):
                     self.assertTrue(me.config_path().is_file())
                     self.assertEqual(me.schema_version(conn), me.latest_schema_version())
                     self.assertEqual(
-                        conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 6
+                        conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 0
                     )
                     self.assertEqual(
                         conn.execute("SELECT COUNT(*) FROM daily_targets").fetchone()[0], 3
@@ -232,6 +232,9 @@ class FreshInstallTests(unittest.TestCase):
                     self.assertEqual(
                         conn.execute("SELECT COUNT(*) FROM weekly_schedule").fetchone()[0], 7
                     )
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM work_sessions").fetchone()[0], 0)
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM payouts").fetchone()[0], 0)
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 0)
                     out = StringIO()
                     with redirect_stdout(out):
                         me.cmd_status(conn, argparse.Namespace())
@@ -245,7 +248,7 @@ class FreshInstallTests(unittest.TestCase):
                 conn = me.get_db()
                 try:
                     self.assertEqual(
-                        conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 6
+                        conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 0
                     )
                     self.assertEqual(
                         conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0],
@@ -310,7 +313,7 @@ class FreshInstallTests(unittest.TestCase):
                         " total_usd, total_inr, usd_per_hr, inr_per_hr, unbilled_mins"
                         " FROM platform_rates"
                     ).fetchall()
-                    self.assertEqual(len(rows), 6)
+                    self.assertEqual(len(rows), 0)
                 finally:
                     conn.close()
 

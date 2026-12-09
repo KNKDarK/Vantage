@@ -119,6 +119,36 @@ export type UserPreferences = {
   currency: "USD" | "INR";
   timezone: string;
   soundEnabled: boolean;
+  theme: string;
+  weekStartDay: "mon" | "sun";
+  productivityGoalHours: number;
+  preferredCategories: string[];
+  preferredPlatforms: string[];
+  onboardingCompleted: boolean;
+  displayName?: string;
+  language?: string;
+  country?: string;
+  dateFormat?: string;
+  notificationEnabled?: boolean;
+  focusSessionMins?: number;
+  monthlyEarningsTarget?: number;
+};
+
+export type SiteCategory = "ai-training" | "freelancing" | "jobs" | "bug-bounty" | "learning" | "dev" | "general";
+export type SiteRole = "work" | "learn" | "distraction";
+export type WorkspaceSite = {
+  id: string;
+  name: string;
+  url: string;
+  category: SiteCategory;
+  role: SiteRole;
+  board: boolean;
+  custom: boolean;
+};
+export type WorkspaceState = {
+  onboarded: boolean;
+  focusAreas: SiteCategory[];
+  sites: WorkspaceSite[];
 };
 
 export type ClientState = {
@@ -128,13 +158,20 @@ export type ClientState = {
 };
 
 export type LocalStorageMigrationPayload = {
-  todos: TodoItem[];
-  xp: number | null;
-  visitDays: string[];
-  currency: "USD" | "INR" | null;
-  soundEnabled: boolean | null;
-  debriefReason: string | null;
-  debriefResult: DebriefResult | null;
+  todos?: TodoItem[];
+  xp?: number;
+  visitDays?: string[];
+  currency?: "USD" | "INR";
+  soundEnabled?: boolean;
+  debriefReason?: string;
+  debriefResult?: unknown;
+};
+
+export type ResetWorkspaceReport = {
+  dataDir: string;
+  databasePath: string;
+  schemaVersion: number;
+  safetyBackup?: string | null;
 };
 
 export type TableCount = {

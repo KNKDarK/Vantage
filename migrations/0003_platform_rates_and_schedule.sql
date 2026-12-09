@@ -1,4 +1,4 @@
--- Views, the weekly timetable and small app metadata.
+﻿-- Views, the weekly timetable and small app metadata.
 --
 -- Everything here is idempotent so it can also run against a legacy personal
 -- database that was baselined at version 1 or 2: existing rows (including
@@ -57,24 +57,20 @@ CREATE TABLE IF NOT EXISTS weekly_schedule (
     proposal_target INTEGER NOT NULL DEFAULT 0
 );
 
--- Mon..Sun. INSERT OR IGNORE so the operator's inline edits survive restarts
--- and so legacy databases keep whatever they already had.
+-- Mon..Sun starter timetable. INSERT OR IGNORE keeps any existing edits.
 INSERT OR IGNORE INTO weekly_schedule
     (day_idx, day_name, category, block_mins, share_pct, focus_plan, suggested_platforms, app_target, proposal_target)
 VALUES
-    (0, 'Mon', 'ai_training', 210, 30, 'AI-training platforms: assessments and tasks (Outlier, DataAnnotation)', '["outlier","dataannotation"]', 0, 0),
-    (1, 'Tue', 'freelancing', 210, 30, 'Freelancing: build your profile, gigs, and demo. Send 5 proposals.', '[]', 0, 5),
-    (2, 'Wed', 'job_applying', 210, 20, 'Job applying: 5 tailored applications (internships and entry-level, with your resume)', '["handshake"]', 5, 0),
-    (3, 'Thu', 'freelancing', 210, 30, 'Freelancing: proposals, client messages, and a portfolio project', '[]', 0, 3),
-    (4, 'Fri', 'ai_training', 210, 30, 'AI-training platforms: tasks and qualifications', '["outlier","mindrift"]', 0, 0),
-    (5, 'Sat', 'bug_bounty', 210, 15, 'Bug bounty learning: PortSwigger, OWASP LLM Top 10, reading huntr programs', '[]', 0, 0),
-    (6, 'Sun', 'review', 60, 5, 'Weekly review (1 hr) and rest. Count applications, replies, and earnings.', '[]', 0, 0);
+    (0, 'Mon', 'ai_training', 120, 25, 'Focused work block (set your own plan).', '[]', 0, 0),
+    (1, 'Tue', 'freelancing', 120, 25, 'Focused work block (set your own plan).', '[]', 0, 0),
+    (2, 'Wed', 'job_applying', 120, 20, 'Focused work block (set your own plan).', '[]', 0, 0),
+    (3, 'Thu', 'freelancing', 120, 15, 'Focused work block (set your own plan).', '[]', 0, 0),
+    (4, 'Fri', 'ai_training', 120, 10, 'Focused work block (set your own plan).', '[]', 0, 0),
+    (5, 'Sat', 'bug_bounty', 60, 3, 'Learning or practice block (set your own plan).', '[]', 0, 0),
+    (6, 'Sun', 'review', 30, 2, 'Weekly review and planning.', '[]', 0, 0);
 
 -- Small key/value store used to record data imports (e.g. the legacy me.db).
 CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-
--- Platform rows the desktop board expects for its week buckets.
-INSERT OR IGNORE INTO platforms (id, status) VALUES ('freelance', 'active'), ('bugbounty', 'active');

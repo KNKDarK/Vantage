@@ -3169,6 +3169,45 @@ mod tests {
         assert!(status.database_path.ends_with(db::DB_FILE));
         assert_eq!(status.schema_version, db::latest_version());
         assert_eq!(status.legacy_status, "notNeeded");
+
+        let gate = save_operator_gate(OperatorGate {
+            display_name: "Local Operator".into(),
+            pin_salt: Some("0123456789abcdef0123456789abcdef".into()),
+            pin_verifier: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+        }).expect("save local operator gate");
+        assert_eq!(gate.display_name, "Local Operator");
+        assert!(get_operator_gate().expect("reload operator gate").pin_verifier.is_some());
+
+        let _ = begin_workspace_setup().expect("begin workspace setup");
+        let sites = vec![WorkspaceSite {
+            id: "example".into(),
+            name: "Example".into(),
+            url: "https://example.com".into(),
+            category: "dev".into(),
+            role: "work".into(),
+            board: true,
+            custom: true,
+            target_rate: 42.5,
+        }];
+        let matrix = HashMap::from([("dev".to_string(), 100)]);
+        complete_onboarding(OnboardingPayload {
+            currency: Some("INR".into()),
+            timezone: Some("Asia/Kolkata".into()),
+            onboarding_completed: Some(true),
+            display_name: Some("Local Operator".into()),
+            focus_areas: Some(vec!["dev".into()]),
+            sites: Some(sites),
+            workspace_currency: Some("EUR".into()),
+            weekly_target_hours: Some(30.0),
+            energy_matrix: Some(matrix),
+            ..OnboardingPayload::default()
+        }).expect("complete first-run workspace setup");
+        let workspace = get_workspace().expect("reload saved workspace");
+        assert!(workspace.onboarded);
+        assert_eq!(workspace.currency, "EUR");
+        assert_eq!(workspace.weekly_target_hours, 30.0);
+        assert_eq!(workspace.energy_matrix.get("dev"), Some(&100));
+        assert_eq!(workspace.sites[0].target_rate, 42.5);
         drop(guard);
     }
 

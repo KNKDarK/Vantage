@@ -78,10 +78,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Copy-Item "src-tauri/target/release/bundle/msi/*.msi" release-artifacts/
           Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" release-artifacts/
-          Get-ChildItem release-artifacts -File | Sort-Object Name | ForEach-Object {
+          # Hash the installers first, then write the file: hashing a folder
+          # that the same pipeline writes into reads a locked file.
+          $installers = Get-ChildItem release-artifacts -File |
+            Where-Object { $_.Extension -in ".msi", ".exe" } |
+            Sort-Object Name
+          $checksums = $installers | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
-          } | Out-File -FilePath release-artifacts/SHA256SUMS.txt -Encoding utf8
+          }
+          $checksums | Out-File -FilePath release-artifacts/SHA256SUMS.txt -Encoding utf8
           Get-Content release-artifacts/SHA256SUMS.txt
 
       - name: Publish GitHub Release

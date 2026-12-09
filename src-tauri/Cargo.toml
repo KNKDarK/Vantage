@@ -3,6 +3,7 @@ name = "vantage"
 version = "0.1.0"
 description = "Vantage - local-first personal command center"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "vantage_lib"

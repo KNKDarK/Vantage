@@ -168,10 +168,39 @@ export default function App() {
       setTimezone(state.preferences.timezone);
       setSound(state.preferences.soundEnabled);
       setPrefs(state.preferences);
-    } catch {
+      try {
+        const ws = await api.getWorkspace();
+        setWorkspace(ws);
+      } catch {
+        // get_workspace is registered; failure here should not strand the UI.
+        setWorkspace({ onboarded: false, focusAreas: [], sites: [] });
+        notify("Could not load workspace setup. Showing Get Started.", "err");
+      }
+    } catch (err) {
       setStreak(registerVisit());
+      // Never strand the UI on the loading screen: fall back to a clean start.
+      setPrefs((prev) => prev ?? {
+        currency: readCurrency(),
+        timezone: "local",
+        soundEnabled: readSound(),
+        theme: "tactical-dark",
+        weekStartDay: "mon",
+        productivityGoalHours: 4,
+        preferredCategories: [],
+        preferredPlatforms: [],
+        onboardingCompleted: false,
+        displayName: "",
+        language: "en",
+        country: "",
+        dateFormat: "auto",
+        notificationEnabled: false,
+        focusSessionMins: 25,
+        monthlyEarningsTarget: 0,
+      });
+      setWorkspace((prev) => prev ?? { onboarded: false, focusAreas: [], sites: [] });
+      notify(`Startup state could not be loaded. ${errorText(err)}`, "err");
     }
-  }, []);
+  }, [notify]);
 
   useEffect(() => {
     void hydrateClientState();

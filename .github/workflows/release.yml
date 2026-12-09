@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Test, Package & Publish Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Frontend typecheck, bundle & tests
+        run: |
+          npm run build
+          npm test
+
+      - name: Rust formatting & tests
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Python tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build Windows installers (MSI & NSIS)
+        run: npm run tauri build -- --bundles msi,nsis
+
+      - name: Stage release artifacts & generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item "src-tauri/target/release/bundle/msi/*.msi" release-artifacts/
+          Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" release-artifacts/
+          Get-ChildItem release-artifacts -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath release-artifacts/SHA256SUMS.txt -Encoding utf8
+          Get-Content release-artifacts/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Vantage Windows Installers
+
+            > **Note:** Installers in this release are **not Authenticode-signed**. Windows SmartScreen may display a warning on first launch.
+
+            - `.msi` — Windows Installer package
+            - `.exe` — NSIS setup executable
+            - `SHA256SUMS.txt` — SHA-256 checksums for all installer artifacts
+
+            No Python runtime or local AI model is required to run Vantage.
+          files: |
+            release-artifacts/*.msi
+            release-artifacts/*.exe
+            release-artifacts/SHA256SUMS.txt

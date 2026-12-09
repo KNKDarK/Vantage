@@ -68,8 +68,43 @@ export const api = {
   saveDebrief: (reason: string, result: DebriefResult | null) =>
     invoke<OperatorState>("save_debrief", { reason, result }),
 
-  updatePreferences: (patch: { currency?: string; timezone?: string; soundEnabled?: boolean }) =>
-    invoke<UserPreferences>("update_preferences", patch),
+  getWorkspace: () => invoke<import("./types").WorkspaceState>("get_workspace"),
+
+  completeOnboarding: (payload: {
+    currency?: string;
+    timezone?: string;
+    soundEnabled?: boolean;
+    theme?: string;
+    weekStartDay?: string;
+    productivityGoalHours?: number;
+    preferredCategories?: string[];
+    preferredPlatforms?: string[];
+    onboardingCompleted?: boolean;
+    focusAreas?: string[];
+    sites?: import("./types").WorkspaceSite[];
+  }) => invoke<ClientState>("complete_onboarding", { payload }),
+
+  resetWorkspace: (confirmPhrase: string) =>
+    invoke<import("./types").ResetWorkspaceReport>("reset_workspace", { confirmPhrase }),
+
+  updatePreferences: (patch: {
+    currency?: string;
+    timezone?: string;
+    soundEnabled?: boolean;
+    theme?: string;
+    weekStartDay?: string;
+    productivityGoalHours?: number;
+    preferredCategories?: string[];
+    preferredPlatforms?: string[];
+    onboardingCompleted?: boolean;
+    displayName?: string;
+    language?: string;
+    country?: string;
+    dateFormat?: string;
+    notificationEnabled?: boolean;
+    focusSessionMins?: number;
+    monthlyEarningsTarget?: number;
+  }) => invoke<UserPreferences>("update_preferences", patch),
 
   validateDatabase: () => invoke<ValidationReport>("validate_database"),
 

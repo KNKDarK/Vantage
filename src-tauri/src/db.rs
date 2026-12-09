@@ -45,6 +45,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "0004_todos_rewards_and_preferences",
         sql: include_str!("../../migrations/0004_todos_rewards_and_preferences.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_onboarding_preferences",
+        sql: include_str!("../../migrations/0005_onboarding_preferences.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "0006_onboarding_profile_and_goals",
+        sql: include_str!("../../migrations/0006_onboarding_profile_and_goals.sql"),
+    },
 ];
 
 /// Tables that identify a database as the legacy personal Vantage schema.
@@ -1001,7 +1011,8 @@ mod tests {
             .expect("drop later tables");
         }
         conn.execute_batch(
-            "INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode, notes)
+            "INSERT INTO platforms (id, status) VALUES ('outlier', 'active');
+             INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode, notes)
                 VALUES ('outlier', '2026-01-02 09:00:00', 90, 0, 'legacy session');
              INSERT INTO payouts (platform_id, paid_at, amount_usd, settled_inr)
                 VALUES ('outlier', '2026-01-03 10:00:00', 25.5, 2100.0);
@@ -1059,9 +1070,12 @@ mod tests {
 
         let conn = open(&path).expect("open");
         assert_eq!(schema_version(&conn).unwrap(), latest_version());
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM platforms"), 6);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM platforms"), 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM daily_targets"), 3);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM weekly_schedule"), 7);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM work_sessions"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM payouts"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM notes"), 0);
         assert_eq!(
             conn.query_row(
                 "SELECT target FROM daily_targets WHERE metric='applications'",
@@ -1075,8 +1089,8 @@ mod tests {
             conn.query_row("SELECT COUNT(*) FROM platform_rates", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            6,
-            "platform_rates view must exist"
+            0,
+            "platform_rates view must exist but be empty on fresh install"
         );
         conn.execute(
             "INSERT INTO notes (note_type, source, title, body_md, created_at)
@@ -1097,7 +1111,7 @@ mod tests {
         // Repeated initialisation must not duplicate or reset anything.
         initialize(&path).expect("re-initialize");
         let conn = open(&path).expect("open again");
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM platforms"), 6);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM platforms"), 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM daily_targets"), 3);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM weekly_schedule"), 7);
         assert_eq!(

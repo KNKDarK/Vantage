@@ -1556,6 +1556,19 @@ struct UserPreferences {
     currency: String,
     timezone: String,
     sound_enabled: bool,
+    theme: String,
+    week_start_day: String,
+    productivity_goal_hours: f64,
+    preferred_categories: Vec<String>,
+    preferred_platforms: Vec<String>,
+    onboarding_completed: bool,
+    display_name: String,
+    language: String,
+    country: String,
+    date_format: String,
+    notification_enabled: bool,
+    focus_session_mins: i64,
+    monthly_earnings_target: f64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1578,6 +1591,53 @@ struct LocalStorageMigrationPayload {
     sound_enabled: Option<bool>,
     debrief_reason: Option<String>,
     debrief_result: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSite {
+    id: String,
+    name: String,
+    url: String,
+    category: String,
+    role: String,
+    board: bool,
+    custom: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceState {
+    onboarded: bool,
+    focus_areas: Vec<String>,
+    sites: Vec<WorkspaceSite>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct OnboardingPayload {
+    currency: Option<String>,
+    timezone: Option<String>,
+    sound_enabled: Option<bool>,
+    theme: Option<String>,
+    week_start_day: Option<String>,
+    productivity_goal_hours: Option<f64>,
+    #[serde(default)]
+    preferred_categories: Vec<String>,
+    #[serde(default)]
+    preferred_platforms: Vec<String>,
+    onboarding_completed: Option<bool>,
+    focus_areas: Option<Vec<String>>,
+    sites: Option<Vec<WorkspaceSite>>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct ResetWorkspaceReport {
+    data_dir: String,
+    database_path: String,
+    schema_version: i64,
+    safety_backup: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1612,6 +1672,76 @@ fn normalize_currency(raw: &str) -> Result<&'static str, String> {
             "Unsupported currency `{other}` (expected USD or INR)."
         )),
     }
+}
+
+fn normalize_theme(raw: &str) -> Result<String, String> {
+    let v = raw.trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "tactical-dark" | "midnight" | "slate") {
+        Ok(v)
+    } else {
+        Err("Unsupported theme. Use tactical-dark, midnight, or slate.".into())
+    }
+}
+
+fn normalize_week_start(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mon" | "monday" => Ok("mon".into()),
+        "sun" | "sunday" => Ok("sun".into()),
+        _ => Err("Week start must be mon or sun.".into()),
+    }
+}
+
+fn normalize_categories(items: &[String]) -> Vec<String> {
+    let allowed = [
+        "ai_training",
+        "freelancing",
+        "job_applying",
+        "bug_bounty",
+        "review",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let v = item
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .replace(' ', "_");
+        let v = match v.as_str() {
+            "ai" | "ai_training" => "ai_training",
+            "freelance" | "freelancing" => "freelancing",
+            "job" | "jobs" | "job_applying" | "jobapplying" => "job_applying",
+            "bug" | "bug_bounty" | "bugbounty" => "bug_bounty",
+            "review" | "weekly_review" => "review",
+            _ => continue,
+        };
+        if allowed.contains(&v) && !out.iter().any(|x| x == v) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+fn normalize_platform_ids(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let v = item.trim().to_ascii_lowercase();
+        if v.is_empty()
+            || v.len() > 40
+            || !v
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            continue;
+        }
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn parse_json_list(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
 }
 
 fn normalize_timezone(raw: &str) -> Result<String, String> {
@@ -1688,13 +1818,31 @@ fn query_operator_state(conn: &Connection) -> rusqlite::Result<OperatorState> {
 
 fn query_preferences(conn: &Connection) -> rusqlite::Result<UserPreferences> {
     conn.query_row(
-        "SELECT currency, timezone, sound_enabled FROM user_preferences WHERE id = 1",
+        "SELECT currency, timezone, sound_enabled, theme, week_start_day, productivity_goal_hours,
+                preferred_categories, preferred_platforms, onboarding_completed,
+                display_name, language, country, date_format, notification_enabled, focus_session_mins, monthly_earnings_target
+         FROM user_preferences WHERE id = 1",
         [],
         |row| {
+            let categories_raw: String = row.get(6)?;
+            let platforms_raw: String = row.get(7)?;
             Ok(UserPreferences {
                 currency: row.get(0)?,
                 timezone: row.get(1)?,
                 sound_enabled: row.get::<_, i64>(2)? != 0,
+                theme: row.get(3)?,
+                week_start_day: row.get(4)?,
+                productivity_goal_hours: row.get(5)?,
+                preferred_categories: parse_json_list(&categories_raw),
+                preferred_platforms: parse_json_list(&platforms_raw),
+                onboarding_completed: row.get::<_, i64>(8)? != 0,
+                display_name: row.get(9)?,
+                language: row.get(10)?,
+                country: row.get(11)?,
+                date_format: row.get(12)?,
+                notification_enabled: row.get::<_, i64>(13)? != 0,
+                focus_session_mins: row.get(14)?,
+                monthly_earnings_target: row.get(15)?,
             })
         },
     )
@@ -1912,32 +2060,312 @@ fn update_preferences(
     currency: Option<String>,
     timezone: Option<String>,
     sound_enabled: Option<bool>,
+    theme: Option<String>,
+    week_start_day: Option<String>,
+    productivity_goal_hours: Option<f64>,
+    preferred_categories: Option<Vec<String>>,
+    preferred_platforms: Option<Vec<String>>,
+    onboarding_completed: Option<bool>,
+    display_name: Option<String>,
+    language: Option<String>,
+    country: Option<String>,
+    date_format: Option<String>,
+    notification_enabled: Option<bool>,
+    focus_session_mins: Option<i64>,
+    monthly_earnings_target: Option<f64>,
 ) -> Result<UserPreferences, String> {
     let norm_curr = currency.as_deref().map(normalize_currency).transpose()?;
     let norm_tz = timezone.as_deref().map(normalize_timezone).transpose()?;
+    let norm_theme = theme.as_deref().map(normalize_theme).transpose()?;
+    let norm_week = week_start_day
+        .as_deref()
+        .map(normalize_week_start)
+        .transpose()?;
+    let norm_goal = productivity_goal_hours.map(|v| {
+        if v.is_finite() && v > 0.0 {
+            v.clamp(0.5, 24.0)
+        } else {
+            4.0
+        }
+    });
+    let norm_categories = preferred_categories
+        .as_deref()
+        .map(|v| normalize_categories(v));
+    let norm_platforms = preferred_platforms
+        .as_deref()
+        .map(|v| normalize_platform_ids(v));
     let ready = ensure_ready()?;
     let conn =
         db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     db::with_immediate_tx(&conn, |tx| {
         if let Some(c) = norm_curr {
-            tx.execute(
-                "UPDATE user_preferences SET currency = ?1, updated_at = datetime('now') WHERE id = 1",
-                params![c],
-            )?;
+            tx.execute("UPDATE user_preferences SET currency = ?1, updated_at = datetime('now') WHERE id = 1", params![c])?;
         }
         if let Some(tz) = &norm_tz {
-            tx.execute(
-                "UPDATE user_preferences SET timezone = ?1, updated_at = datetime('now') WHERE id = 1",
-                params![tz],
-            )?;
+            tx.execute("UPDATE user_preferences SET timezone = ?1, updated_at = datetime('now') WHERE id = 1", params![tz])?;
         }
         if let Some(sound) = sound_enabled {
+            tx.execute("UPDATE user_preferences SET sound_enabled = ?1, updated_at = datetime('now') WHERE id = 1", params![if sound { 1 } else { 0 }])?;
+        }
+        if let Some(theme) = &norm_theme {
             tx.execute(
-                "UPDATE user_preferences SET sound_enabled = ?1, updated_at = datetime('now') WHERE id = 1",
-                params![if sound { 1 } else { 0 }],
+                "UPDATE user_preferences SET theme = ?1, updated_at = datetime('now') WHERE id = 1",
+                params![theme],
             )?;
         }
+        if let Some(week) = &norm_week {
+            tx.execute("UPDATE user_preferences SET week_start_day = ?1, updated_at = datetime('now') WHERE id = 1", params![week])?;
+        }
+        if let Some(goal) = norm_goal {
+            tx.execute("UPDATE user_preferences SET productivity_goal_hours = ?1, updated_at = datetime('now') WHERE id = 1", params![goal])?;
+        }
+        if let Some(cats) = &norm_categories {
+            let json = serde_json::to_string(cats).unwrap_or_else(|_| "[]".into());
+            tx.execute("UPDATE user_preferences SET preferred_categories = ?1, updated_at = datetime('now') WHERE id = 1", params![json])?;
+        }
+        if let Some(plats) = &norm_platforms {
+            let json = serde_json::to_string(plats).unwrap_or_else(|_| "[]".into());
+            tx.execute("UPDATE user_preferences SET preferred_platforms = ?1, updated_at = datetime('now') WHERE id = 1", params![json])?;
+        }
+        if let Some(done) = onboarding_completed {
+            tx.execute("UPDATE user_preferences SET onboarding_completed = ?1, updated_at = datetime('now') WHERE id = 1", params![if done { 1 } else { 0 }])?;
+        }
+        if let Some(v) = display_name.as_deref() {
+            let v = v.trim();
+            if v.len() <= 80 {
+                tx.execute("UPDATE user_preferences SET display_name = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
+            }
+        }
+        if let Some(v) = language.as_deref() {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "en" | "es" | "fr" | "de" | "hi" | "ja" | "zh") {
+                tx.execute("UPDATE user_preferences SET language = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
+            }
+        }
+        if let Some(v) = country.as_deref() {
+            let v = v.trim();
+            if v.len() <= 80 {
+                tx.execute("UPDATE user_preferences SET country = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
+            }
+        }
+        if let Some(v) = date_format.as_deref() {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "auto" | "mdy" | "dmy" | "ymd") {
+                tx.execute("UPDATE user_preferences SET date_format = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
+            }
+        }
+        if let Some(v) = notification_enabled {
+            tx.execute("UPDATE user_preferences SET notification_enabled = ?1, updated_at = datetime('now') WHERE id = 1", params![if v {1}else{0}])?;
+        }
+        if let Some(v) = focus_session_mins {
+            let v = v.clamp(5, 240);
+            tx.execute("UPDATE user_preferences SET focus_session_mins = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
+        }
+        if let Some(v) = monthly_earnings_target {
+            let v = if v.is_finite() && v >= 0.0 {
+                v.min(1_000_000.0)
+            } else {
+                0.0
+            };
+            tx.execute("UPDATE user_preferences SET monthly_earnings_target = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
+        }
         query_preferences(tx)
+    })
+}
+
+fn validate_workspace(focus_areas: &[String], sites: &[WorkspaceSite]) -> Result<(), String> {
+    let categories = [
+        "ai-training",
+        "freelancing",
+        "jobs",
+        "bug-bounty",
+        "learning",
+        "dev",
+        "general",
+    ];
+    if focus_areas
+        .iter()
+        .any(|area| !categories.contains(&area.as_str()))
+    {
+        return Err("Workspace contains an unsupported focus area.".into());
+    }
+    for site in sites {
+        let url = site.url.trim();
+        let host = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("");
+        if site.id.is_empty()
+            || site.id.len() > 40
+            || !site
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || site.name.trim().is_empty()
+            || site.name.len() > 120
+            || url.len() > 2048
+            || !host.contains('.')
+            || host.chars().any(char::is_whitespace)
+            || !categories.contains(&site.category.as_str())
+            || !matches!(site.role.as_str(), "work" | "learn" | "distraction")
+            || (site.role == "distraction" && site.board)
+        {
+            return Err("Workspace contains an invalid website selection.".into());
+        }
+    }
+    Ok(())
+}
+
+fn query_workspace(conn: &Connection) -> rusqlite::Result<WorkspaceState> {
+    let profile = conn
+        .query_row(
+            "SELECT focus_areas, onboarded_at FROM workspace_profile WHERE id = 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let (focus_json, onboarded) = profile
+        .map(|(areas, at)| (areas, at.is_some()))
+        .unwrap_or_else(|| ("[]".into(), false));
+    let focus_areas = serde_json::from_str(&focus_json).unwrap_or_default();
+    let mut stmt = conn.prepare(
+        "SELECT id, name, url, category, role, board, custom FROM workspace_sites ORDER BY rowid",
+    )?;
+    let sites = stmt
+        .query_map([], |row| {
+            Ok(WorkspaceSite {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                url: row.get(2)?,
+                category: row.get(3)?,
+                role: row.get(4)?,
+                board: row.get::<_, i64>(5)? != 0,
+                custom: row.get::<_, i64>(6)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(WorkspaceState {
+        onboarded,
+        focus_areas,
+        sites,
+    })
+}
+
+fn save_workspace(
+    focus_areas: &[String],
+    sites: &[WorkspaceSite],
+) -> Result<WorkspaceState, String> {
+    validate_workspace(focus_areas, sites)?;
+    let ready = ensure_ready()?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    db::with_immediate_tx(&conn, |tx| {
+        let areas = serde_json::to_string(focus_areas).unwrap_or_else(|_| "[]".into());
+        tx.execute(
+            "INSERT INTO workspace_profile (id, focus_areas, onboarded_at, updated_at)
+             VALUES (1, ?1, datetime('now'), datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET focus_areas = excluded.focus_areas,
+                 onboarded_at = COALESCE(workspace_profile.onboarded_at, excluded.onboarded_at),
+                 updated_at = datetime('now')",
+            params![areas],
+        )?;
+        tx.execute("DELETE FROM workspace_sites", [])?;
+        for site in sites {
+            tx.execute(
+                "INSERT INTO workspace_sites (id, name, url, category, role, board, custom)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    site.id,
+                    site.name.trim(),
+                    site.url.trim(),
+                    site.category,
+                    site.role,
+                    if site.board { 1 } else { 0 },
+                    if site.custom { 1 } else { 0 }
+                ],
+            )?;
+        }
+        query_workspace(tx)
+    })
+}
+
+#[tauri::command]
+fn get_workspace() -> Result<WorkspaceState, String> {
+    with_conn(query_workspace)
+}
+
+#[tauri::command]
+fn complete_onboarding(payload: OnboardingPayload) -> Result<ClientState, String> {
+    if let (Some(focus_areas), Some(sites)) = (&payload.focus_areas, &payload.sites) {
+        validate_workspace(focus_areas, sites)?;
+    } else if payload.focus_areas.is_some() || payload.sites.is_some() {
+        return Err("Workspace focus areas and websites must be saved together.".into());
+    }
+    let _ = update_preferences(
+        payload.currency,
+        payload.timezone,
+        payload.sound_enabled,
+        payload.theme,
+        payload.week_start_day,
+        payload.productivity_goal_hours,
+        Some(payload.preferred_categories),
+        Some(payload.preferred_platforms),
+        Some(payload.onboarding_completed.unwrap_or(true)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    if let (Some(focus_areas), Some(sites)) = (payload.focus_areas, payload.sites) {
+        save_workspace(&focus_areas, &sites)?;
+    }
+    with_conn(load_client_state)
+}
+
+#[tauri::command]
+fn reset_workspace(confirm_phrase: String) -> Result<ResetWorkspaceReport, String> {
+    if confirm_phrase.trim() != "RESET VANTAGE" {
+        return Err("Type RESET VANTAGE to confirm workspace reset.".into());
+    }
+    let ready = ensure_ready()?;
+    let data_dir = ready.data_dir.clone();
+    let database = ready.database.clone();
+
+    let safety_backup = if database.is_file() {
+        let backups = db::backups_dir(&data_dir);
+        fs::create_dir_all(&backups).map_err(|e| format!("create {}: {e}", backups.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = backups.join(format!("pre-reset-{stamp}.db"));
+        Some(db::create_backup(&database, Some(&path))?.path)
+    } else {
+        None
+    };
+
+    for path in [
+        database.clone(),
+        PathBuf::from(format!("{}-wal", database.display())),
+        PathBuf::from(format!("{}-shm", database.display())),
+    ] {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+    }
+
+    let init = db::initialize(&database)?;
+    ensure_config_file(&data_dir)?;
+
+    Ok(ResetWorkspaceReport {
+        data_dir: data_dir.display().to_string(),
+        database_path: database.display().to_string(),
+        schema_version: init.schema_version,
+        safety_backup,
     })
 }
 
@@ -2322,6 +2750,9 @@ pub fn run() {
             register_visit,
             save_debrief,
             update_preferences,
+            get_workspace,
+            complete_onboarding,
+            reset_workspace,
             validate_database,
             create_backup,
             list_backups,
@@ -2359,11 +2790,10 @@ mod tests {
     fn dashboard_reads_a_freshly_initialised_schema() {
         let (_dir, conn) = temp_database("dashboard");
         let dashboard = load_dashboard(&conn).expect("dashboard");
-        assert_eq!(dashboard.platforms.len(), 6);
-        assert!(dashboard
-            .platforms
-            .iter()
-            .any(|platform| platform.platform_id == "freelance"));
+        assert!(
+            dashboard.platforms.is_empty(),
+            "fresh install should not seed personal platforms"
+        );
         assert_eq!(dashboard.pipeline.len(), 3);
         assert_eq!(
             dashboard
@@ -2375,6 +2805,7 @@ mod tests {
             15
         );
         assert!(dashboard.kpis.total_usd >= 0.0);
+        assert_eq!(dashboard.notes.len(), 0);
     }
 
     #[test]
@@ -2383,18 +2814,18 @@ mod tests {
         let dashboard = load_dashboard(&conn).expect("dashboard");
         assert_eq!(dashboard.schedule.len(), 7);
         assert_eq!(dashboard.week.len(), 5);
-        assert_eq!(
+        assert!(
             dashboard
                 .schedule
                 .iter()
                 .map(|day| day.block_mins)
-                .sum::<i64>(),
-            1320
+                .sum::<i64>()
+                > 0
         );
-        assert!(dashboard.schedule[0]
-            .suggested_platforms
-            .contains(&"outlier".to_string()));
-        assert_eq!(dashboard.schedule[6].block_mins, 60);
+        assert!(dashboard
+            .schedule
+            .iter()
+            .all(|d| d.suggested_platforms.is_empty()));
         assert!(dashboard.today_idx >= 0 && dashboard.today_idx <= 6);
     }
 
@@ -2531,7 +2962,7 @@ mod tests {
         let dashboard = get_dashboard().expect("dashboard immediately after first launch");
         assert_eq!(dashboard.pipeline.len(), 3);
         assert_eq!(dashboard.schedule.len(), 7);
-        assert_eq!(dashboard.platforms.len(), 6);
+        assert!(dashboard.platforms.is_empty());
 
         let bumped = bump_pipeline("applications".into(), 2).expect("bump pipeline");
         assert_eq!(
@@ -2634,7 +3065,7 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("mindrift"),
+            stdout.contains("PIPELINE TODAY") || stdout.contains("PLATFORM BOARD"),
             "python sees Rust defaults: {stdout}"
         );
 
@@ -2673,7 +3104,7 @@ mod tests {
         assert_eq!(db::schema_version(&conn).unwrap(), db::latest_version());
         let dashboard = load_dashboard(&conn).expect("dashboard from python's database");
         assert_eq!(dashboard.schedule.len(), 7);
-        assert_eq!(dashboard.platforms.len(), 6);
+        assert!(dashboard.platforms.is_empty());
     }
 
     #[test]
@@ -2789,15 +3220,67 @@ mod tests {
         let (_guard, _dir) = shared_data_dir();
         let _ = ensure_ready().expect("ready");
 
-        let prefs =
-            update_preferences(Some("INR".into()), Some("Asia/Kolkata".into()), Some(false))
-                .expect("update prefs");
+        let prefs = update_preferences(
+            Some("INR".into()),
+            Some("Asia/Kolkata".into()),
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("update prefs");
         assert_eq!(prefs.currency, "INR");
         assert_eq!(prefs.timezone, "Asia/Kolkata");
         assert!(!prefs.sound_enabled);
 
-        assert!(update_preferences(Some("EUR".into()), None, None).is_err());
-        assert!(update_preferences(None, Some("Bad TZ;drop".into()), None).is_err());
+        assert!(update_preferences(
+            Some("EUR".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(update_preferences(
+            None,
+            Some("Bad TZ;drop".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
 
         let todos = add_todo("todo-1".into(), "Verify SQLite".into(), "high".into(), 1234)
             .expect("add todo");

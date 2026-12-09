@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText } from "./lib/api";
+import GetStarted from "./components/GetStarted";
 import type {
   Dashboard,
   DebriefResult,
@@ -8,6 +9,7 @@ import type {
   Toast,
   TodoItem,
   UserPreferences,
+  WorkspaceState,
 } from "./lib/types";
 import { longDate } from "./lib/format";
 import { dayPlatforms } from "./lib/schedule";
@@ -72,6 +74,8 @@ export default function App() {
   const [currency, setCurrency] = useState<Currency>(readCurrency);
   const [timezone, setTimezone] = useState<string>("local");
   const [sound, setSound] = useState(readSound);
+  const [prefs, setPrefs] = useState<UserPreferences | null>(null);
+  const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const [xp, setXp] = useState(() => readNumber(XP_KEY, 0));
   const [streak, setStreak] = useState(1);
   const [combo, setCombo] = useState(1);
@@ -146,12 +150,12 @@ export default function App() {
       const rawXp = localStorage.getItem(XP_KEY);
       const state = await api.migrateLocalStorage({
         todos: legacyTodos,
-        xp: rawXp !== null ? readNumber(XP_KEY, 0) : null,
+        xp: rawXp !== null ? readNumber(XP_KEY, 0) : undefined,
         visitDays,
-        currency: localStorage.getItem(CURRENCY_KEY) === "INR" ? "INR" : localStorage.getItem(CURRENCY_KEY) === "USD" ? "USD" : null,
-        soundEnabled: localStorage.getItem(SOUND_KEY) !== null ? localStorage.getItem(SOUND_KEY) !== "0" : null,
-        debriefReason: localStorage.getItem("vantage.debrief.reason"),
-        debriefResult: debriefRes,
+        currency: localStorage.getItem(CURRENCY_KEY) === "INR" ? "INR" : localStorage.getItem(CURRENCY_KEY) === "USD" ? "USD" : undefined,
+        soundEnabled: localStorage.getItem(SOUND_KEY) !== null ? localStorage.getItem(SOUND_KEY) !== "0" : undefined,
+        debriefReason: localStorage.getItem("vantage.debrief.reason") ?? undefined,
+        debriefResult: debriefRes ?? undefined,
       });
       const visited = await api.registerVisit(isoDay());
       sqlHydrated.current = true;
@@ -163,6 +167,7 @@ export default function App() {
       setCurrency(state.preferences.currency);
       setTimezone(state.preferences.timezone);
       setSound(state.preferences.soundEnabled);
+      setPrefs(state.preferences);
     } catch {
       setStreak(registerVisit());
     }
@@ -424,16 +429,53 @@ export default function App() {
     );
   }
 
-  if (!data) {
+  if (!data || !prefs || !workspace) {
     return (
       <div className="relative grid h-full place-items-center">
         <Ambient />
         <div className="relative z-20 flex items-center gap-2 font-mono text-[12px] text-slate-400">
           <Spinner className="h-4 w-4 text-cyan-300" />
-          Loading ledger…
+          Loading workspace...
         </div>
       </div>
     );
+  }
+
+  if (!prefs.onboardingCompleted && !workspace.onboarded) {
+    return (
+      <div className="relative h-full">
+        <Ambient />
+        <GetStarted
+          initial={workspace}
+          defaultCurrency={prefs.currency}
+          onDone={async (ws, prefPatch) => {
+            const state = await api.completeOnboarding({
+              ...prefPatch,
+              preferredCategories: prefs.preferredCategories,
+              preferredPlatforms: prefs.preferredPlatforms,
+              theme: prefs.theme,
+              weekStartDay: prefs.weekStartDay,
+              productivityGoalHours: prefs.productivityGoalHours,
+              soundEnabled: prefs.soundEnabled,
+              onboardingCompleted: true,
+              focusAreas: ws.focusAreas,
+              sites: ws.sites,
+            });
+            setPrefs(state.preferences);
+            setWorkspace(ws);
+            setCurrency(state.preferences.currency);
+            setTimezone(state.preferences.timezone);
+            setSound(state.preferences.soundEnabled);
+            setTodos(state.todos);
+            notify("Workspace ready.", "ok");
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (!prefs.onboardingCompleted && workspace.onboarded) {
+    void api.updatePreferences({ onboardingCompleted: true }).then((p) => setPrefs(p)).catch(() => {});
   }
 
   const todayDay = data.schedule.find((day) => day.dayIdx === data.todayIdx) ?? null;

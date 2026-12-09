@@ -455,7 +455,7 @@ class LegacyMigrationTests(unittest.TestCase):
             ):
                 status = me.migrate_legacy_data()
             self.assertEqual(status["status"], "failed")
-            self.assertFalse(me.db_path().exists())
+            self.assertFalse((root / "Vantage" / "vantage.db").exists())
             self.assertEqual((root / "me" / "me.db").read_bytes(), source_bytes)
             self.assertEqual(len(sorted((root / "me").glob("me.db.backup-*"))), 1)
 
@@ -586,6 +586,32 @@ class Phase2DataReliabilityTests(unittest.TestCase):
                     self.assertIn("Ship release", (csv_dir / "todos.csv").read_text(encoding="utf-8"))
                 finally:
                     conn.close()
+
+    def test_csv_export_guards_spreadsheet_formulas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    me.cmd_todos(
+                        conn,
+                        argparse.Namespace(
+                            action="add", priority="high", rest=["=cmd|'/C calc'!A0"]
+                        ),
+                    )
+                    me.write_note(
+                        conn, "manual", "test", "=1+1", '=HYPERLINK("http://example.com")'
+                    )
+                    csv_dir = root / "csv_guard"
+                    me.cmd_export(conn, argparse.Namespace(format="csv", out=str(csv_dir)))
+                finally:
+                    conn.close()
+            todos = (csv_dir / "todos.csv").read_text(encoding="utf-8")
+            notes = (csv_dir / "notes.csv").read_text(encoding="utf-8")
+            self.assertIn("'=cmd|", todos)
+            self.assertIn("'=1+1", notes)
+            self.assertIn("\"'=HYPERLINK(", notes)
+            self.assertNotIn(",=HYPERLINK(", notes)
 
 
 if __name__ == "__main__":

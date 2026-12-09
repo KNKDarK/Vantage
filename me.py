@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -876,7 +877,7 @@ def cmd_review(conn: sqlite3.Connection, _args: argparse.Namespace) -> None:
                 return
             print("Starting llama-server on demand...")
             spawned_proc = subprocess.Popen(
-                [bin_path, "-m", model_path, "--port", "8080", *cfg.get("llama_extra_args", [])],
+                [bin_path, "-m", model_path, "--port", llama_port(cfg), *cfg.get("llama_extra_args", [])],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -974,6 +975,29 @@ def cmd_backup(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
     print(f"Backup saved and verified: {target}")
 
 
+def llama_port(cfg: dict) -> str:
+    """The port to launch llama-server on, taken from the configured URLs."""
+    for key in ("llama_health_url", "llama_url"):
+        try:
+            port = urllib.parse.urlsplit(str(cfg.get(key) or "")).port
+        except ValueError:
+            port = None
+        if port:
+            return str(port)
+    return "8080"
+
+
+def csv_cell(value) -> str:
+    """Stops spreadsheet programs from running exported text as a formula."""
+    text = "" if value is None else str(value)
+    if text[:1] in {"=", "+", "-", "@", "\t", "\r"}:
+        try:
+            float(text.strip())
+        except ValueError:
+            return "'" + text
+    return text
+
+
 def cmd_export(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
     stamp = int(time.time())
     if args.format == "json":
@@ -1021,7 +1045,7 @@ def cmd_export(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
             writer = csv.writer(fh)
             writer.writerow(headers)
             for row in cur.fetchall():
-                writer.writerow(["" if v is None else v for v in row])
+                writer.writerow([csv_cell(v) for v in row])
         tmp.replace(dest)
     print(f"CSV export saved: {out_dir}")
 

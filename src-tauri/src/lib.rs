@@ -4,13 +4,13 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::Manager;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tauri::Manager;
 
 const DEFAULT_TARGETS: [(&str, i64); 3] = [("applications", 15), ("proposals", 5), ("replies", 2)];
 const NOTE_COLS: &str =
@@ -139,7 +139,12 @@ impl Default for AppConfig {
             llama_health_url: "http://127.0.0.1:8080/health".into(),
             llama_server_bin: String::new(),
             model_path: String::new(),
-            llama_extra_args: vec!["--n-gpu-layers".into(), "12".into(), "--ctx-size".into(), "4096".into()],
+            llama_extra_args: vec![
+                "--n-gpu-layers".into(),
+                "12".into(),
+                "--ctx-size".into(),
+                "4096".into(),
+            ],
             git_repos: Vec::new(),
         }
     }
@@ -250,7 +255,9 @@ fn ensure_ready() -> Result<&'static Ready, String> {
     }
     let ready = prepare(&data_dir(), &legacy_data_dir())?;
     let _ = READY.set(ready);
-    Ok(READY.get().expect("Vantage caches its initialisation result"))
+    Ok(READY
+        .get()
+        .expect("Vantage caches its initialisation result"))
 }
 
 fn ensure_config_file(dir: &Path) -> Result<(), String> {
@@ -265,8 +272,8 @@ fn ensure_config_file(dir: &Path) -> Result<(), String> {
 
 fn with_conn<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
     let ready = ensure_ready()?;
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     f(&conn).map_err(|e| e.to_string())
 }
 
@@ -391,8 +398,10 @@ fn category_map(schedule: &[ScheduleDay]) -> HashMap<String, String> {
                 .or_insert_with(|| day.category.clone());
         }
     }
-    map.entry("freelance".into()).or_insert("freelancing".into());
-    map.entry("handshake".into()).or_insert("job_applying".into());
+    map.entry("freelance".into())
+        .or_insert("freelancing".into());
+    map.entry("handshake".into())
+        .or_insert("job_applying".into());
     map.entry("bugbounty".into()).or_insert("bug_bounty".into());
     map
 }
@@ -476,7 +485,9 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
     let mut targets: Vec<(String, i64)> = Vec::new();
     {
         let mut stmt = conn.prepare("SELECT metric, target FROM daily_targets")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
         for row in rows {
             targets.push(row?);
         }
@@ -484,7 +495,8 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
 
     let mut counts: Vec<(String, i64)> = Vec::new();
     {
-        let mut stmt = conn.prepare("SELECT metric, count FROM pipeline_logs WHERE log_date = ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT metric, count FROM pipeline_logs WHERE log_date = ?1")?;
         let rows = stmt.query_map(params![today], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -713,7 +725,10 @@ fn log_work(
             params![pid],
         )?;
         conn.execute(
-            &format!("UPDATE platforms SET last_checked_at = {} WHERE id = ?1", now_sql()),
+            &format!(
+                "UPDATE platforms SET last_checked_at = {} WHERE id = ?1",
+                now_sql()
+            ),
             params![pid],
         )?;
 
@@ -734,7 +749,11 @@ fn log_work(
         };
         let mut body = format!(
             "Completed **{mins}m** {} on `{pid}`.",
-            if focus_mode { "focus session" } else { "session" }
+            if focus_mode {
+                "focus session"
+            } else {
+                "session"
+            }
         );
         if !session_note.is_empty() {
             body.push_str(&format!("\n- Accomplished: {session_note}"));
@@ -819,15 +838,7 @@ fn add_note(title: String, body: String, platform_id: Option<String>) -> Result<
     };
 
     with_conn(|conn| {
-        insert_note(
-            conn,
-            "manual",
-            "gui",
-            &title,
-            &body,
-            pid.as_deref(),
-            None,
-        )?;
+        insert_note(conn, "manual", "gui", &title, &body, pid.as_deref(), None)?;
         load_dashboard(conn)
     })
 }
@@ -1133,6 +1144,23 @@ fn apply_review(review: &Value, valid_ids: &HashSet<String>) -> Result<Note, Str
     })
 }
 
+// Vantage launches llama-server on the port named in the configured URLs, so a
+// custom llama_url / llama_health_url is not ignored.
+fn configured_llama_port(cfg: &AppConfig) -> String {
+    llama_port_from_url(&cfg.llama_health_url)
+        .or_else(|| llama_port_from_url(&cfg.llama_url))
+        .unwrap_or_else(|| "8080".into())
+}
+
+fn llama_port_from_url(url: &str) -> Option<String> {
+    let authority = url.split("://").nth(1)?.split(['/', '?', '#']).next()?;
+    let (_, port) = authority.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(port.to_string())
+}
+
 // Starts llama-server on demand when config.json points at a local binary.
 // The guard kills the child when dropped if Vantage started it.
 fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
@@ -1166,7 +1194,7 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
         .arg("-m")
         .arg(model)
         .arg("--port")
-        .arg("8080")
+        .arg(configured_llama_port(cfg))
         .args(&cfg.llama_extra_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1365,7 +1393,9 @@ fn evaluate_week_blocking(reason: String) -> Result<WeekEvaluation, String> {
     }
 
     let weekday: String = with_conn(|conn| {
-        conn.query_row("SELECT strftime('%w','now','localtime')", [], |row| row.get(0))
+        conn.query_row("SELECT strftime('%w','now','localtime')", [], |row| {
+            row.get(0)
+        })
     })?;
     if weekday != "0" {
         return Err("The weekly debrief is scored on Sundays only. Keep the reason saved and submit it on Sunday.".into());
@@ -1393,7 +1423,13 @@ Return JSON with points (integer 0-1000), verdict (one short sentence addressed 
 and evidence (up to 4 short lines that justify the score, citing the reason or the stats)."
     );
 
-    let review = llm_json(&cfg, WEEK_DEBRIEF_SYSTEM, &user_prompt, "week_debrief", schema)?;
+    let review = llm_json(
+        &cfg,
+        WEEK_DEBRIEF_SYSTEM,
+        &user_prompt,
+        "week_debrief",
+        schema,
+    )?;
 
     let points = review
         .get("points")
@@ -1572,7 +1608,9 @@ fn normalize_currency(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "USD" => Ok("USD"),
         "INR" => Ok("INR"),
-        other => Err(format!("Unsupported currency `{other}` (expected USD or INR).")),
+        other => Err(format!(
+            "Unsupported currency `{other}` (expected USD or INR)."
+        )),
     }
 }
 
@@ -1762,13 +1800,18 @@ fn get_client_state() -> Result<ClientState, String> {
 #[tauri::command]
 fn migrate_local_storage(payload: LocalStorageMigrationPayload) -> Result<ClientState, String> {
     let ready = ensure_ready()?;
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     apply_local_storage_migration(&conn, payload)
 }
 
 #[tauri::command]
-fn add_todo(id: String, text: String, priority: String, created_at: i64) -> Result<Vec<TodoItem>, String> {
+fn add_todo(
+    id: String,
+    text: String,
+    priority: String,
+    created_at: i64,
+) -> Result<Vec<TodoItem>, String> {
     let trimmed = text.trim().to_string();
     let id = id.trim().to_string();
     if id.is_empty() || trimmed.is_empty() {
@@ -1810,8 +1853,8 @@ fn add_xp(delta: i64) -> Result<OperatorState, String> {
         return with_conn(query_operator_state);
     }
     let ready = ensure_ready()?;
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     db::with_immediate_tx(&conn, |tx| {
         tx.execute(
             "UPDATE operator_state SET xp = MAX(0, xp + ?1), updated_at = datetime('now') WHERE id = 1",
@@ -1824,8 +1867,8 @@ fn add_xp(delta: i64) -> Result<OperatorState, String> {
 #[tauri::command]
 fn register_visit(day: String) -> Result<OperatorState, String> {
     let ready = ensure_ready()?;
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     db::with_immediate_tx(&conn, |tx| {
         let current = query_operator_state(tx)?;
         let merged = merge_visit_days(current.visit_days, vec![day]);
@@ -1841,8 +1884,8 @@ fn register_visit(day: String) -> Result<OperatorState, String> {
 #[tauri::command]
 fn save_debrief(reason: String, result: Option<Value>) -> Result<OperatorState, String> {
     let ready = ensure_ready()?;
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     let result_json = result.as_ref().and_then(|v| serde_json::to_string(v).ok());
     db::with_immediate_tx(&conn, |tx| {
         if result_json.is_some() {
@@ -1873,8 +1916,8 @@ fn update_preferences(
     let norm_curr = currency.as_deref().map(normalize_currency).transpose()?;
     let norm_tz = timezone.as_deref().map(normalize_timezone).transpose()?;
     let ready = ensure_ready()?;
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     db::with_immediate_tx(&conn, |tx| {
         if let Some(c) = norm_curr {
             tx.execute(
@@ -1930,6 +1973,21 @@ fn restore_backup(backup_path: String) -> Result<db::RestoreReport, String> {
 fn csv_escape(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+// Spreadsheet programs run a cell that starts with =, +, -, @, tab or CR as a
+// formula. Notes and imported text are untrusted, so those cells get a leading
+// apostrophe and stay text. Plain numbers keep their sign.
+fn csv_sanitize(field: &str) -> String {
+    let risky = matches!(
+        field.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    );
+    if risky && field.trim().parse::<f64>().is_err() {
+        format!("'{field}")
     } else {
         field.to_string()
     }
@@ -2004,7 +2062,9 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
 
     let payouts = {
         let mut stmt = conn
-            .prepare("SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id")
+            .prepare(
+                "SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -2059,9 +2119,7 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
         let mut stmt = conn
             .prepare(&format!("SELECT {NOTE_COLS} FROM notes n ORDER BY n.id"))
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], map_note)
-            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], map_note).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?
     };
@@ -2141,7 +2199,13 @@ fn export_csv_to_dir(conn: &Connection, dir: &Path) -> Result<CsvExportReport, S
 
     for (filename, sql, headers) in specs {
         let mut lines = Vec::new();
-        lines.push(headers.iter().map(|h| csv_escape(h)).collect::<Vec<_>>().join(","));
+        lines.push(
+            headers
+                .iter()
+                .map(|h| csv_escape(h))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
         let col_count = headers.len();
         let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
@@ -2157,7 +2221,7 @@ fn export_csv_to_dir(conn: &Connection, dir: &Path) -> Result<CsvExportReport, S
                     }
                     rusqlite::types::ValueRef::Blob(_) => String::new(),
                 };
-                cells.push(csv_escape(&val));
+                cells.push(csv_escape(&csv_sanitize(&val)));
             }
             lines.push(cells.join(","));
             total_rows += 1;
@@ -2188,27 +2252,23 @@ fn export_json(dest_path: Option<String>) -> Result<ExportReport, String> {
             .join("exports")
             .join(format!("vantage-export-{}.json", unix_stamp())),
     };
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     export_json_to_path(&conn, &target)
 }
 
 #[tauri::command]
 fn export_csv(dest_dir: Option<String>) -> Result<CsvExportReport, String> {
     let ready = ensure_ready()?;
-    let target = match dest_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let target = match dest_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => PathBuf::from(p),
         None => ready
             .data_dir
             .join("exports")
             .join(format!("vantage-csv-{}", unix_stamp())),
     };
-    let conn = db::open(&ready.database)
-        .map_err(|e| format!("open {}: {e}", ready.database.display()))?;
+    let conn =
+        db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     export_csv_to_dir(&conn, &target)
 }
 
@@ -2389,7 +2449,10 @@ mod tests {
 
         let error = ensure_llama(&config).expect_err("no server and no config");
         assert!(error.contains("optional"), "{error}");
-        assert!(error.contains("Everything else in Vantage works"), "{error}");
+        assert!(
+            error.contains("Everything else in Vantage works"),
+            "{error}"
+        );
 
         config.llama_server_bin = "llama-server-that-does-not-exist".into();
         config.model_path = dir.join("missing.gguf").display().to_string();
@@ -2400,7 +2463,42 @@ mod tests {
         fs::write(dir.join("model.gguf"), b"not a real model").unwrap();
         let error = ensure_llama(&config).expect_err("missing executable");
         assert!(error.contains("llama_server_bin"), "{error}");
-        assert!(error.contains("Everything else in Vantage keeps working"), "{error}");
+        assert!(
+            error.contains("Everything else in Vantage keeps working"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn csv_export_guards_spreadsheet_formulas() {
+        let (dir, conn) = temp_database("csv-guard");
+        insert_note(
+            &conn,
+            "manual",
+            "test",
+            "=1+1",
+            "=HYPERLINK(\"http://example.com\")",
+            None,
+            None,
+        )
+        .expect("insert note");
+        let out = dir.join("csv");
+        export_csv_to_dir(&conn, &out).expect("export csv");
+        let notes = fs::read_to_string(out.join("notes.csv")).expect("read notes.csv");
+        assert!(notes.contains("'=1+1"), "{notes}");
+        assert!(notes.contains("'=HYPERLINK"), "{notes}");
+        assert_eq!(csv_sanitize("-12.5"), "-12.5");
+        assert_eq!(csv_sanitize("plain note"), "plain note");
+    }
+
+    #[test]
+    fn launched_llama_server_uses_the_configured_port() {
+        let mut config = AppConfig::default();
+        assert_eq!(configured_llama_port(&config), "8080");
+        config.llama_health_url = "http://127.0.0.1:9091/health".into();
+        config.llama_url = "http://127.0.0.1:9091/v1/chat/completions".into();
+        assert_eq!(configured_llama_port(&config), "9091");
+        assert_eq!(llama_port_from_url("http://127.0.0.1/v1"), None);
     }
 
     /// One initialisation per process backs the command layer, so the tests that
@@ -2409,9 +2507,7 @@ mod tests {
         static LOCK: Mutex<()> = Mutex::new(());
         static DIR: OnceLock<PathBuf> = OnceLock::new();
         static LEGACY: OnceLock<PathBuf> = OnceLock::new();
-        let guard = LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = DIR.get_or_init(|| {
             let dir = db::unique_temp_dir("commands");
             let legacy = LEGACY.get_or_init(|| dir.join("legacy"));
@@ -2448,8 +2544,8 @@ mod tests {
             2
         );
 
-        let logged = log_work("outlier".into(), 30, false, Some("wrote a rubric".into()))
-            .expect("log work");
+        let logged =
+            log_work("outlier".into(), 30, false, Some("wrote a rubric".into())).expect("log work");
         assert_eq!(
             logged
                 .platforms
@@ -2465,7 +2561,10 @@ mod tests {
 
         add_note("Probe".into(), "searchable payload in a note".into(), None).expect("add note");
         let hits = list_notes(Some("searchable".into()), None, Some(10)).expect("search notes");
-        assert!(!hits.is_empty(), "notes search must work right after install");
+        assert!(
+            !hits.is_empty(),
+            "notes search must work right after install"
+        );
 
         let updated = update_platform(
             "outlier".into(),
@@ -2496,7 +2595,11 @@ mod tests {
         drop(guard);
     }
 
-    fn run_python_cli(data_dir: &Path, legacy_dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    fn run_python_cli(
+        data_dir: &Path,
+        legacy_dir: &Path,
+        args: &[&str],
+    ) -> Option<std::process::Output> {
         let root = repo_root();
         let python = if cfg!(windows) { "python" } else { "python3" };
         std::process::Command::new(python)
@@ -2530,7 +2633,10 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("mindrift"), "python sees Rust defaults: {stdout}");
+        assert!(
+            stdout.contains("mindrift"),
+            "python sees Rust defaults: {stdout}"
+        );
 
         let hit = run_python_cli(&root, &legacy, &["hit", "app", "1"]).expect("python hit");
         assert!(
@@ -2683,8 +2789,9 @@ mod tests {
         let (_guard, _dir) = shared_data_dir();
         let _ = ensure_ready().expect("ready");
 
-        let prefs = update_preferences(Some("INR".into()), Some("Asia/Kolkata".into()), Some(false))
-            .expect("update prefs");
+        let prefs =
+            update_preferences(Some("INR".into()), Some("Asia/Kolkata".into()), Some(false))
+                .expect("update prefs");
         assert_eq!(prefs.currency, "INR");
         assert_eq!(prefs.timezone, "Asia/Kolkata");
         assert!(!prefs.sound_enabled);

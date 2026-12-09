@@ -173,7 +173,10 @@ pub fn migrate(conn: &Connection) -> Result<i64, String> {
     // No recorded migration (a fresh file, or an interrupted first attempt)
     // means the schema has to be recognised instead of replayed blindly.
     if applied.is_empty() {
-        let existing: HashSet<&String> = tables.iter().filter(|t| *t != "schema_migrations").collect();
+        let existing: HashSet<&String> = tables
+            .iter()
+            .filter(|t| *t != "schema_migrations")
+            .collect();
         if !existing.is_empty() {
             let baseline = legacy_baseline(conn)?;
             record_baseline(conn, baseline)?;
@@ -277,8 +280,7 @@ pub fn initialize(db_path: &Path) -> Result<InitReport, String> {
             )
         })?;
     }
-    let conn = open(db_path)
-        .map_err(|e| describe_db_error(db_path, "open", &e.to_string()))?;
+    let conn = open(db_path).map_err(|e| describe_db_error(db_path, "open", &e.to_string()))?;
     let version = migrate(&conn).map_err(|e| describe_db_error(db_path, "initialise", &e))?;
     drop(conn);
     Ok(InitReport {
@@ -443,11 +445,16 @@ fn same_file(a: &str, b: &Path) -> bool {
 }
 
 fn import_database(source: &Path, dest: &Path) -> Result<(), String> {
-    let source_conn = Connection::open(source)
-        .map_err(|e| format!("cannot open {}: {e}", source.display()))?;
+    let source_conn =
+        Connection::open(source).map_err(|e| format!("cannot open {}: {e}", source.display()))?;
     let integrity: String = source_conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .map_err(|e| format!("{} is not a readable SQLite database: {e}", source.display()))?;
+        .map_err(|e| {
+            format!(
+                "{} is not a readable SQLite database: {e}",
+                source.display()
+            )
+        })?;
     if integrity != "ok" {
         return Err(format!(
             "{} failed SQLite's integrity check: {integrity}",
@@ -517,7 +524,9 @@ fn table_counts(conn: &Connection) -> Result<Vec<(String, i64)>, String> {
     let mut counts = Vec::new();
     for table in LEGACY_CORE_TABLES {
         let count: i64 = conn
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
             .map_err(|e| format!("count {table}: {e}"))?;
         counts.push((table.to_string(), count));
     }
@@ -539,8 +548,8 @@ fn copy_database(from: &Connection, to_path: &Path) -> Result<(), String> {
 
 fn copy_to_unique_backup(source: &Path) -> Result<PathBuf, String> {
     let backup = unique_backup_path(source);
-    let conn = Connection::open(source)
-        .map_err(|e| format!("cannot open {}: {e}", source.display()))?;
+    let conn =
+        Connection::open(source).map_err(|e| format!("cannot open {}: {e}", source.display()))?;
     copy_database(&conn, &backup)?;
     Ok(backup)
 }
@@ -645,7 +654,9 @@ fn all_table_counts(conn: &Connection) -> Result<Vec<TableCount>, String> {
     let mut out = Vec::with_capacity(tables.len());
     for table in tables {
         let count: i64 = conn
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
             .map_err(|e| format!("count {table}: {e}"))?;
         out.push(TableCount {
             table: table.to_string(),
@@ -659,7 +670,10 @@ fn all_table_counts(conn: &Connection) -> Result<Vec<TableCount>, String> {
 /// required core tables.
 pub fn validate_database(db_path: &Path) -> Result<ValidationReport, String> {
     if !db_path.is_file() {
-        return Err(format!("Database file does not exist: {}", db_path.display()));
+        return Err(format!(
+            "Database file does not exist: {}",
+            db_path.display()
+        ));
     }
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
@@ -691,7 +705,10 @@ pub fn validate_database(db_path: &Path) -> Result<ValidationReport, String> {
             integrity,
             schema_version: 0,
             table_counts: Vec::new(),
-            message: format!("Not a valid Vantage database (missing tables: {})", missing.join(", ")),
+            message: format!(
+                "Not a valid Vantage database (missing tables: {})",
+                missing.join(", ")
+            ),
         });
     }
 
@@ -728,7 +745,10 @@ fn timestamped_backup_file(dir: &Path, prefix: &str) -> PathBuf {
 /// and returns its metadata.
 pub fn create_backup(db_path: &Path, dest: Option<&Path>) -> Result<BackupReport, String> {
     if !db_path.is_file() {
-        return Err(format!("Database file does not exist: {}", db_path.display()));
+        return Err(format!(
+            "Database file does not exist: {}",
+            db_path.display()
+        ));
     }
     let target = match dest {
         Some(p) => p.to_path_buf(),
@@ -877,7 +897,10 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
 
         let verified = validate_database(&staging)?;
         if !verified.valid {
-            return Err(format!("Staged restore failed validation: {}", verified.message));
+            return Err(format!(
+                "Staged restore failed validation: {}",
+                verified.message
+            ));
         }
         Ok(verified)
     })();
@@ -914,7 +937,9 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
             let _ = fs::rename(&old_tmp, db_path);
         }
         let _ = fs::remove_file(&staging);
-        return Err(format!("could not move restored database into place: {err}"));
+        return Err(format!(
+            "could not move restored database into place: {err}"
+        ));
     }
 
     let _ = fs::remove_file(&old_tmp);
@@ -970,8 +995,10 @@ mod tests {
         if with_blocker {
             conn.execute_batch(MIGRATIONS[1].sql).expect("blocker");
             conn.execute_batch(MIGRATIONS[2].sql).expect("view");
-            conn.execute_batch("DROP TABLE IF EXISTS weekly_schedule; DROP TABLE IF EXISTS app_meta;")
-                .expect("drop later tables");
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS weekly_schedule; DROP TABLE IF EXISTS app_meta;",
+            )
+            .expect("drop later tables");
         }
         conn.execute_batch(
             "INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode, notes)
@@ -1015,7 +1042,10 @@ mod tests {
             .iter()
             .map(|m| (m.version, m.name.to_string(), m.sql.to_string()))
             .collect();
-        assert_eq!(embedded, on_disk, "Rust must embed the shared migrations verbatim");
+        assert_eq!(
+            embedded, on_disk,
+            "Rust must embed the shared migrations verbatim"
+        );
     }
 
     #[test]
@@ -1033,14 +1063,17 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM daily_targets"), 3);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM weekly_schedule"), 7);
         assert_eq!(
-            conn.query_row("SELECT target FROM daily_targets WHERE metric='applications'", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            conn.query_row(
+                "SELECT target FROM daily_targets WHERE metric='applications'",
+                [],
+                |r| { r.get::<_, i64>(0) }
+            )
             .unwrap(),
             15
         );
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM platform_rates", [], |r| r.get::<_, i64>(0))
+            conn.query_row("SELECT COUNT(*) FROM platform_rates", [], |r| r
+                .get::<_, i64>(0))
                 .unwrap(),
             6,
             "platform_rates view must exist"
@@ -1067,7 +1100,10 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM platforms"), 6);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM daily_targets"), 3);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM weekly_schedule"), 7);
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM schema_migrations"), latest_version());
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM schema_migrations"),
+            latest_version()
+        );
     }
 
     #[test]
@@ -1078,7 +1114,12 @@ mod tests {
         legacy_fixture(&source, false);
 
         let report = migrate_legacy(&new_dir, &old_dir);
-        assert_eq!(report.outcome, LegacyOutcome::Migrated, "{:?}", report.message);
+        assert_eq!(
+            report.outcome,
+            LegacyOutcome::Migrated,
+            "{:?}",
+            report.message
+        );
 
         let backups: Vec<PathBuf> = fs::read_dir(&old_dir)
             .unwrap()
@@ -1098,9 +1139,11 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM payouts"), 1);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM pipeline_logs"), 1);
         assert_eq!(
-            conn.query_row("SELECT target FROM daily_targets WHERE metric='applications'", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            conn.query_row(
+                "SELECT target FROM daily_targets WHERE metric='applications'",
+                [],
+                |r| { r.get::<_, i64>(0) }
+            )
             .unwrap(),
             9,
             "user edits to targets must survive"
@@ -1135,7 +1178,10 @@ mod tests {
                     .is_some_and(|name| name.starts_with("me.db.backup-"))
             })
             .count();
-        assert_eq!(backups_after, 1, "second run must not create another backup");
+        assert_eq!(
+            backups_after, 1,
+            "second run must not create another backup"
+        );
         let conn = open(&dest).unwrap();
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM notes"), 1);
     }
@@ -1148,7 +1194,12 @@ mod tests {
         legacy_fixture(&source, true);
 
         let report = migrate_legacy(&new_dir, &old_dir);
-        assert_eq!(report.outcome, LegacyOutcome::Migrated, "{:?}", report.message);
+        assert_eq!(
+            report.outcome,
+            LegacyOutcome::Migrated,
+            "{:?}",
+            report.message
+        );
         let conn = open(&new_dir.join(DB_FILE)).unwrap();
         assert_eq!(schema_version(&conn).unwrap(), latest_version());
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM notes"), 1);
@@ -1175,12 +1226,19 @@ mod tests {
         }
 
         let report = migrate_legacy(&new_dir, &old_dir);
-        assert_eq!(report.outcome, LegacyOutcome::Migrated, "{:?}", report.message);
+        assert_eq!(
+            report.outcome,
+            LegacyOutcome::Migrated,
+            "{:?}",
+            report.message
+        );
         let conn = open(&new_dir.join(DB_FILE)).unwrap();
         assert_eq!(
-            conn.query_row("SELECT focus_plan FROM weekly_schedule WHERE day_idx = 0", [], |r| {
-                r.get::<_, String>(0)
-            })
+            conn.query_row(
+                "SELECT focus_plan FROM weekly_schedule WHERE day_idx = 0",
+                [],
+                |r| { r.get::<_, String>(0) }
+            )
             .unwrap(),
             "my own plan"
         );
@@ -1223,7 +1281,11 @@ mod tests {
         let report = migrate_legacy(&new_dir, &old_dir);
         assert_eq!(report.outcome, LegacyOutcome::Conflict);
         assert!(report.message.unwrap().contains("untouched"));
-        assert_eq!(fs::read(&dest).unwrap(), dest_before, "destination must not change");
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            dest_before,
+            "destination must not change"
+        );
         assert_eq!(
             fs::read(old_dir.join(LEGACY_DB_FILE)).unwrap(),
             source_before,
@@ -1242,8 +1304,15 @@ mod tests {
         let report = migrate_legacy(&new_dir, &old_dir);
         assert_eq!(report.outcome, LegacyOutcome::Failed);
         assert!(report.message.as_ref().unwrap().contains("left untouched"));
-        assert!(!new_dir.join(DB_FILE).exists(), "no half-written database is left");
-        assert_eq!(fs::read(&source).unwrap(), garbage, "source bytes preserved");
+        assert!(
+            !new_dir.join(DB_FILE).exists(),
+            "no half-written database is left"
+        );
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            garbage,
+            "source bytes preserved"
+        );
     }
 
     #[test]
@@ -1260,7 +1329,10 @@ mod tests {
         let report = migrate_legacy(&new_dir, &old_dir);
         assert_eq!(report.outcome, LegacyOutcome::Failed);
         assert!(
-            report.message.unwrap().contains("does not look like a Vantage database"),
+            report
+                .message
+                .unwrap()
+                .contains("does not look like a Vantage database"),
             "the failure must explain why"
         );
         assert!(!new_dir.join(DB_FILE).exists());
@@ -1280,7 +1352,11 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         let tables = user_tables(&conn).unwrap();
         assert!(tables.contains("somebody_elses"));
-        assert_eq!(schema_version(&conn).unwrap(), 0, "no migration history written");
+        assert_eq!(
+            schema_version(&conn).unwrap(),
+            0,
+            "no migration history written"
+        );
     }
 
     #[test]
@@ -1297,7 +1373,11 @@ mod tests {
     fn legacy_config_is_copied_only_when_missing() {
         let old_dir = unique_temp_dir("config-src");
         let new_dir = old_dir.join("Vantage");
-        fs::write(old_dir.join(CONFIG_FILE), br#"{"model_path":"D:\\models\\m.gguf"}"#).unwrap();
+        fs::write(
+            old_dir.join(CONFIG_FILE),
+            br#"{"model_path":"D:\\models\\m.gguf"}"#,
+        )
+        .unwrap();
 
         copy_legacy_config(&new_dir, &old_dir);
         let copied = fs::read_to_string(new_dir.join(CONFIG_FILE)).unwrap();

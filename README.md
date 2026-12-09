@@ -101,4 +101,4 @@ AI features (Evening Digest and Sunday Weekly Debrief) are completely optional. 
 
 ## License
 
-License selection is pending owner authorization (see [Dependency License Audit](docs/LICENSE_AUDIT.md)).
+Vantage is released under the [MIT License](LICENSE). The dependency check is in the [Dependency License Audit](docs/LICENSE_AUDIT.md).

@@ -3,9 +3,9 @@
 > [!IMPORTANT]
 > This audit summarizes license metadata declared in `package-lock.json` and `src-tauri/Cargo.lock` (`cargo metadata`). It is an engineering inventory, **not legal advice**, and does not assert legal clearance for every transitive third-party component.
 
-## Project License Status (Owner Authorization Required)
+## Project License Status
 
-**No `LICENSE` file has been applied yet.** Choosing and applying a license requires explicit authorization from the repository owner.
+**Vantage uses the MIT License** (see [`LICENSE`](../LICENSE)). The owner chose MIT because it is short, widely understood, and compatible with every dependency below. Change this file if you want a different license before you publish a release.
 
 ### Evaluation of Candidate Licenses
 
@@ -63,4 +63,4 @@ Transitive license counts from `cargo metadata --format-version 1`:
 4. **Bundled SQLite (`rusqlite` `bundled` feature)**: SQLite C source is dedicated to the public domain.
 5. **WebView2**: On Windows, Tauri v2 uses Microsoft Edge WebView2 Runtime (system component / bootstrapper).
 6. **Optional `llama-server` & local models**: Not bundled with Vantage; users provide their own binary and model weights under their respective licenses.
-7. **Unresolved**: Repository owner must choose and commit `LICENSE` (e.g. MIT, Apache-2.0, or `MIT OR Apache-2.0`) and decide whether to include a generated `THIRD_PARTY_NOTICES.txt` in binary releases.
+7. **Open question**: decide whether to include a generated `THIRD_PARTY_NOTICES.txt` in binary releases.

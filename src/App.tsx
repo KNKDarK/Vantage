@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText } from "./lib/api";
-import GetStarted from "./components/GetStarted";
+import OperatorLogin from "./components/OperatorLogin";
+import WorkspaceSetup from "./components/WorkspaceSetup";
 import type {
   Dashboard,
   DebriefResult,
@@ -9,6 +10,7 @@ import type {
   Toast,
   TodoItem,
   UserPreferences,
+  OperatorGate,
   WorkspaceState,
 } from "./lib/types";
 import { longDate } from "./lib/format";
@@ -70,6 +72,10 @@ export default function App() {
   } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [fatal, setFatal] = useState<string | null>(null);
+  const [gate, setGate] = useState<OperatorGate | null>(null);
+  const [gateError, setGateError] = useState<string | null>(null);
+  const [gateLoaded, setGateLoaded] = useState(false);
+  const [sessionActive, setSessionActive] = useState(false);
 
   const [currency, setCurrency] = useState<Currency>(readCurrency);
   const [timezone, setTimezone] = useState<string>("local");
@@ -101,6 +107,19 @@ export default function App() {
     setFatal(null);
   }, []);
 
+  const loadGate = useCallback(async () => {
+    setGateError(null);
+    try {
+      setGate(await api.getOperatorGate());
+    } catch (err) {
+      setGateError(errorText(err));
+    } finally {
+      setGateLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => { void loadGate(); }, [loadGate]);
+
   const refresh = useCallback(async () => {
     try {
       absorb(await api.getDashboard());
@@ -110,13 +129,14 @@ export default function App() {
   }, [absorb]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (sessionActive) void refresh();
+  }, [refresh, sessionActive]);
 
   // Report a legacy `%LOCALAPPDATA%\me` database that was left alone because
   // both locations exist. Informational only; the dashboard still loads.
   useEffect(() => {
     void (async () => {
+      if (!sessionActive) return;
       try {
         const status = await api.startupStatus();
         if (status.legacyStatus === "conflict" || status.legacyStatus === "failed") {
@@ -126,7 +146,7 @@ export default function App() {
         // Outside the desktop shell: the dashboard call reports real errors.
       }
     })();
-  }, [notify]);
+  }, [notify, sessionActive]);
 
   // One-time idempotent migration of localStorage todos/rewards/prefs into SQLite.
   const hydrateClientState = useCallback(async () => {
@@ -173,7 +193,7 @@ export default function App() {
         setWorkspace(ws);
       } catch {
         // get_workspace is registered; failure here should not strand the UI.
-        setWorkspace({ onboarded: false, focusAreas: [], sites: [] });
+        setWorkspace({ onboarded: false, focusAreas: [], sites: [], currency: "USD", weeklyTargetHours: 22, energyMatrix: {} });
         notify("Could not load workspace setup. Showing Get Started.", "err");
       }
     } catch (err) {
@@ -197,14 +217,14 @@ export default function App() {
         focusSessionMins: 25,
         monthlyEarningsTarget: 0,
       });
-      setWorkspace((prev) => prev ?? { onboarded: false, focusAreas: [], sites: [] });
+      setWorkspace((prev) => prev ?? { onboarded: false, focusAreas: [], sites: [], currency: "USD", weeklyTargetHours: 22, energyMatrix: {} });
       notify(`Startup state could not be loaded. ${errorText(err)}`, "err");
     }
   }, [notify]);
 
   useEffect(() => {
-    void hydrateClientState();
-  }, [hydrateClientState]);
+    if (sessionActive) void hydrateClientState();
+  }, [hydrateClientState, sessionActive]);
 
   useEffect(() => {
     audio.enabled = sound;
@@ -458,6 +478,30 @@ export default function App() {
     );
   }
 
+  if (!gateLoaded) {
+    return <div className="relative grid h-full place-items-center bg-[#070B12] font-mono text-xs text-slate-400"><Ambient /><span className="relative z-10">OPENING LOCAL VAULT…</span></div>;
+  }
+
+  if (!sessionActive) {
+    return <OperatorLogin
+      profile={gate}
+      loadError={gateError}
+      onRetry={() => void loadGate()}
+      onContinue={async (profile, intent) => {
+        const saved = await api.saveOperatorGate(profile);
+        if (intent === "setup") await api.beginWorkspaceSetup();
+        setGate(saved);
+        setSessionActive(true);
+      }}
+      onRestore={async (path) => {
+        await api.restoreBackup(path);
+        setGate(await api.getOperatorGate());
+        setGateError(null);
+        setSessionActive(false);
+      }}
+    />;
+  }
+
   if (!data || !prefs || !workspace) {
     return (
       <div className="relative grid h-full place-items-center">
@@ -474,12 +518,15 @@ export default function App() {
     return (
       <div className="relative h-full">
         <Ambient />
-        <GetStarted
+        <WorkspaceSetup
           initial={workspace}
-          defaultCurrency={prefs.currency}
-          onDone={async (ws, prefPatch) => {
+          operatorName={gate?.displayName ?? prefs.displayName ?? ""}
+          initialTimezone={timezone === "local" ? Intl.DateTimeFormat().resolvedOptions().timeZone : timezone}
+          onDone={async (ws, operatorName, setupTimezone) => {
             const state = await api.completeOnboarding({
-              ...prefPatch,
+              currency: prefs.currency,
+              timezone: setupTimezone === "local" ? timezone : setupTimezone,
+              displayName: operatorName,
               preferredCategories: prefs.preferredCategories,
               preferredPlatforms: prefs.preferredPlatforms,
               theme: prefs.theme,
@@ -489,9 +536,14 @@ export default function App() {
               onboardingCompleted: true,
               focusAreas: ws.focusAreas,
               sites: ws.sites,
+              workspaceCurrency: ws.currency,
+              weeklyTargetHours: ws.weeklyTargetHours,
+              energyMatrix: ws.energyMatrix,
             });
             setPrefs(state.preferences);
-            setWorkspace(ws);
+            setWorkspace(await api.getWorkspace());
+            const savedGate = await api.saveOperatorGate({ displayName: operatorName, pinSalt: gate?.pinSalt ?? null, pinVerifier: gate?.pinVerifier ?? null });
+            setGate(savedGate);
             setCurrency(state.preferences.currency);
             setTimezone(state.preferences.timezone);
             setSound(state.preferences.soundEnabled);

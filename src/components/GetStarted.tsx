@@ -133,6 +133,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
         role: customRole,
         board: customBoard && customRole !== "distraction",
         custom: true,
+        targetRate: 0,
       })
     );
     setCustomUrl("");
@@ -155,6 +156,9 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
         onboarded: true,
         focusAreas: [...focus] as SiteCategory[],
         sites: [...picked.values()],
+        currency: "USD",
+        weeklyTargetHours: 22,
+        energyMatrix: {},
       };
       await onDone(state, { currency, timezone });
     } catch (err) {

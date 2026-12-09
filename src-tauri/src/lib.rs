@@ -1603,6 +1603,8 @@ struct WorkspaceSite {
     role: String,
     board: bool,
     custom: bool,
+    #[serde(default)]
+    target_rate: f64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1611,6 +1613,17 @@ struct WorkspaceState {
     onboarded: bool,
     focus_areas: Vec<String>,
     sites: Vec<WorkspaceSite>,
+    currency: String,
+    weekly_target_hours: f64,
+    energy_matrix: HashMap<String, i64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct OperatorGate {
+    display_name: String,
+    pin_salt: Option<String>,
+    pin_verifier: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -1627,8 +1640,12 @@ struct OnboardingPayload {
     #[serde(default)]
     preferred_platforms: Vec<String>,
     onboarding_completed: Option<bool>,
+    display_name: Option<String>,
     focus_areas: Option<Vec<String>>,
     sites: Option<Vec<WorkspaceSite>>,
+    workspace_currency: Option<String>,
+    weekly_target_hours: Option<f64>,
+    energy_matrix: Option<HashMap<String, i64>>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -2210,6 +2227,8 @@ fn validate_workspace(focus_areas: &[String], sites: &[WorkspaceSite]) -> Result
             || !categories.contains(&site.category.as_str())
             || !matches!(site.role.as_str(), "work" | "learn" | "distraction")
             || (site.role == "distraction" && site.board)
+            || !site.target_rate.is_finite()
+            || !(0.0..=1_000_000.0).contains(&site.target_rate)
         {
             return Err("Workspace contains an invalid website selection.".into());
         }
@@ -2220,17 +2239,28 @@ fn validate_workspace(focus_areas: &[String], sites: &[WorkspaceSite]) -> Result
 fn query_workspace(conn: &Connection) -> rusqlite::Result<WorkspaceState> {
     let profile = conn
         .query_row(
-            "SELECT focus_areas, onboarded_at FROM workspace_profile WHERE id = 1",
+            "SELECT focus_areas, onboarded_at, currency, weekly_target_hours, energy_matrix
+             FROM workspace_profile WHERE id = 1",
             [],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
         )
         .optional()?;
-    let (focus_json, onboarded) = profile
-        .map(|(areas, at)| (areas, at.is_some()))
-        .unwrap_or_else(|| ("[]".into(), false));
+    let (focus_json, onboarded, currency, weekly_target_hours, matrix_json) = profile
+        .map(|(areas, at, currency, hours, matrix)| (areas, at.is_some(), currency, hours, matrix))
+        .unwrap_or_else(|| ("[]".into(), false, "USD".into(), 22.0, "{}".into()));
     let focus_areas = serde_json::from_str(&focus_json).unwrap_or_default();
+    let energy_matrix = serde_json::from_str(&matrix_json).unwrap_or_default();
     let mut stmt = conn.prepare(
-        "SELECT id, name, url, category, role, board, custom FROM workspace_sites ORDER BY rowid",
+        "SELECT id, name, url, category, role, board, custom, target_rate
+         FROM workspace_sites ORDER BY rowid",
     )?;
     let sites = stmt
         .query_map([], |row| {
@@ -2242,6 +2272,7 @@ fn query_workspace(conn: &Connection) -> rusqlite::Result<WorkspaceState> {
                 role: row.get(4)?,
                 board: row.get::<_, i64>(5)? != 0,
                 custom: row.get::<_, i64>(6)? != 0,
+                target_rate: row.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2249,32 +2280,56 @@ fn query_workspace(conn: &Connection) -> rusqlite::Result<WorkspaceState> {
         onboarded,
         focus_areas,
         sites,
+        currency,
+        weekly_target_hours,
+        energy_matrix,
     })
 }
 
 fn save_workspace(
     focus_areas: &[String],
     sites: &[WorkspaceSite],
+    currency: &str,
+    weekly_target_hours: f64,
+    energy_matrix: &HashMap<String, i64>,
 ) -> Result<WorkspaceState, String> {
     validate_workspace(focus_areas, sites)?;
+    if !matches!(currency, "USD" | "INR" | "EUR") {
+        return Err("Workspace currency must be USD, INR, or EUR.".into());
+    }
+    if !weekly_target_hours.is_finite() || !(1.0..=100.0).contains(&weekly_target_hours) {
+        return Err("Weekly target must be between 1 and 100 hours.".into());
+    }
+    let matrix_total: i64 = energy_matrix.values().sum();
+    if energy_matrix.keys().any(|area| !focus_areas.contains(area))
+        || focus_areas.iter().any(|area| !energy_matrix.contains_key(area))
+        || energy_matrix.values().any(|share| !(0..=100).contains(share))
+        || (!focus_areas.is_empty() && matrix_total != 100)
+        || (focus_areas.is_empty() && !energy_matrix.is_empty())
+    {
+        return Err("Weekly energy shares must match selected tracks and total 100%.".into());
+    }
     let ready = ensure_ready()?;
     let conn =
         db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
     db::with_immediate_tx(&conn, |tx| {
         let areas = serde_json::to_string(focus_areas).unwrap_or_else(|_| "[]".into());
+        let matrix = serde_json::to_string(energy_matrix).unwrap_or_else(|_| "{}".into());
         tx.execute(
-            "INSERT INTO workspace_profile (id, focus_areas, onboarded_at, updated_at)
-             VALUES (1, ?1, datetime('now'), datetime('now'))
+            "INSERT INTO workspace_profile
+                (id, focus_areas, onboarded_at, updated_at, currency, weekly_target_hours, energy_matrix)
+             VALUES (1, ?1, datetime('now'), datetime('now'), ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET focus_areas = excluded.focus_areas,
                  onboarded_at = COALESCE(workspace_profile.onboarded_at, excluded.onboarded_at),
-                 updated_at = datetime('now')",
-            params![areas],
+                 updated_at = datetime('now'), currency = excluded.currency,
+                 weekly_target_hours = excluded.weekly_target_hours, energy_matrix = excluded.energy_matrix",
+            params![areas, currency, weekly_target_hours, matrix],
         )?;
         tx.execute("DELETE FROM workspace_sites", [])?;
         for site in sites {
             tx.execute(
-                "INSERT INTO workspace_sites (id, name, url, category, role, board, custom)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO workspace_sites (id, name, url, category, role, board, custom, target_rate)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     site.id,
                     site.name.trim(),
@@ -2282,12 +2337,79 @@ fn save_workspace(
                     site.category,
                     site.role,
                     if site.board { 1 } else { 0 },
-                    if site.custom { 1 } else { 0 }
+                    if site.custom { 1 } else { 0 },
+                    site.target_rate
                 ],
             )?;
         }
         query_workspace(tx)
     })
+}
+
+fn query_operator_gate(conn: &Connection) -> rusqlite::Result<OperatorGate> {
+    conn.query_row(
+        "SELECT display_name, operator_pin_salt, operator_pin_verifier
+         FROM user_preferences WHERE id = 1",
+        [],
+        |row| {
+            Ok(OperatorGate {
+                display_name: row.get(0)?,
+                pin_salt: row.get(1)?,
+                pin_verifier: row.get(2)?,
+            })
+        },
+    )
+}
+
+#[tauri::command]
+fn get_operator_gate() -> Result<OperatorGate, String> {
+    with_conn(query_operator_gate)
+}
+
+#[tauri::command]
+fn save_operator_gate(profile: OperatorGate) -> Result<OperatorGate, String> {
+    let display_name = profile.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 40 {
+        return Err("Operator callsign must contain 1 to 40 characters.".into());
+    }
+    match (&profile.pin_salt, &profile.pin_verifier) {
+        (None, None) => {}
+        (Some(salt), Some(verifier))
+            if salt.len() == 32
+                && salt.bytes().all(|c| c.is_ascii_hexdigit())
+                && verifier.len() == 64
+                && verifier.bytes().all(|c| c.is_ascii_hexdigit()) => {}
+        _ => return Err("Local PIN verifier is invalid.".into()),
+    }
+    let ready = ensure_ready()?;
+    let conn = db::open(&ready.database).map_err(|e| format!("open database: {e}"))?;
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute(
+            "UPDATE user_preferences SET display_name = ?1, operator_pin_salt = ?2,
+                operator_pin_verifier = ?3, updated_at = datetime('now') WHERE id = 1",
+            params![display_name, profile.pin_salt, profile.pin_verifier],
+        )?;
+        query_operator_gate(tx)
+    })
+    .map_err(|e| format!("save operator profile: {e}"))
+}
+
+#[tauri::command]
+fn begin_workspace_setup() -> Result<WorkspaceState, String> {
+    let ready = ensure_ready()?;
+    let conn = db::open(&ready.database).map_err(|e| format!("open database: {e}"))?;
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute(
+            "UPDATE user_preferences SET onboarding_completed = 0, updated_at = datetime('now') WHERE id = 1",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE workspace_profile SET onboarded_at = NULL, updated_at = datetime('now') WHERE id = 1",
+            [],
+        )?;
+        query_workspace(tx)
+    })
+    .map_err(|e| format!("start workspace setup: {e}"))
 }
 
 #[tauri::command]
@@ -2312,7 +2434,7 @@ fn complete_onboarding(payload: OnboardingPayload) -> Result<ClientState, String
         Some(payload.preferred_categories),
         Some(payload.preferred_platforms),
         Some(payload.onboarding_completed.unwrap_or(true)),
-        None,
+        payload.display_name,
         None,
         None,
         None,
@@ -2321,9 +2443,30 @@ fn complete_onboarding(payload: OnboardingPayload) -> Result<ClientState, String
         None,
     )?;
     if let (Some(focus_areas), Some(sites)) = (payload.focus_areas, payload.sites) {
-        save_workspace(&focus_areas, &sites)?;
+        let energy_matrix = payload
+            .energy_matrix
+            .unwrap_or_else(|| default_energy_matrix(&focus_areas));
+        save_workspace(
+            &focus_areas,
+            &sites,
+            payload.workspace_currency.as_deref().unwrap_or("USD"),
+            payload.weekly_target_hours.unwrap_or(22.0),
+            &energy_matrix,
+        )?;
     }
     with_conn(load_client_state)
+}
+
+fn default_energy_matrix(focus_areas: &[String]) -> HashMap<String, i64> {
+    let base = if focus_areas.is_empty() { 0 } else { 100 / focus_areas.len() as i64 };
+    let remainder = if focus_areas.is_empty() { 0 } else { 100 % focus_areas.len() as i64 };
+    focus_areas
+        .iter()
+        .enumerate()
+        .map(|(index, area)| {
+            (area.clone(), base + if (index as i64) < remainder { 1 } else { 0 })
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -2750,7 +2893,10 @@ pub fn run() {
             register_visit,
             save_debrief,
             update_preferences,
+            get_operator_gate,
+            save_operator_gate,
             get_workspace,
+            begin_workspace_setup,
             complete_onboarding,
             reset_workspace,
             validate_database,

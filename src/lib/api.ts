@@ -17,6 +17,11 @@ import type {
   UserPreferences,
   ValidationReport,
   WeekEvaluation,
+  EnergyMatrix,
+  OperatorGate,
+  WorkspaceCurrency,
+  WorkspaceSite,
+  WorkspaceState,
 } from "./types";
 
 export const api = {
@@ -68,7 +73,13 @@ export const api = {
   saveDebrief: (reason: string, result: DebriefResult | null) =>
     invoke<OperatorState>("save_debrief", { reason, result }),
 
-  getWorkspace: () => invoke<import("./types").WorkspaceState>("get_workspace"),
+  getWorkspace: () => invoke<WorkspaceState>("get_workspace"),
+
+  getOperatorGate: () => invoke<OperatorGate>("get_operator_gate"),
+
+  saveOperatorGate: (profile: OperatorGate) => invoke<OperatorGate>("save_operator_gate", { profile }),
+
+  beginWorkspaceSetup: () => invoke<WorkspaceState>("begin_workspace_setup"),
 
   completeOnboarding: (payload: {
     currency?: string;
@@ -81,7 +92,11 @@ export const api = {
     preferredPlatforms?: string[];
     onboardingCompleted?: boolean;
     focusAreas?: string[];
-    sites?: import("./types").WorkspaceSite[];
+    sites?: WorkspaceSite[];
+    displayName?: string;
+    workspaceCurrency?: WorkspaceCurrency;
+    weeklyTargetHours?: number;
+    energyMatrix?: EnergyMatrix;
   }) => invoke<ClientState>("complete_onboarding", { payload }),
 
   resetWorkspace: (confirmPhrase: string) =>

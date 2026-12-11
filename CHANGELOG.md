@@ -25,6 +25,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - The first 0.2.0 start copies the 0.1.0 webview storage from `%LOCALAPPDATA%\com.me.vantage\`. Todos, XP and preferences reach SQLite, and the upgrade does not look like a new install.
 - Clippy findings in the Rust backend (sort key, string replace, redundant closure, test setup).
+- Crash reports stop at 20 files, so a repeating panic cannot fill the disk.
+- If the 0.1.0 webview copy fails, the import retries on the next start instead of marking itself done with an empty payload.
+- The release workflow fails when the pushed tag does not match the version in `package.json`.
 - Dependency advisories: `rusqlite` 0.32 → 0.44 (`libsqlite3-sys` 0.39) and `serde_json` 1.0.154 → 1.0.157. `cargo audit` now reports no vulnerabilities.
 
 ## [Unreleased]

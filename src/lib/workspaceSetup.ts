@@ -7,7 +7,7 @@ function sharesFromWeights(keys: string[], weights: number[], total: number): Re
   const normalizedTotal = normalized.reduce((sum, weight) => sum + weight, 0);
   const exact = normalized.map((weight) => (weight / normalizedTotal) * total);
   const shares = exact.map(Math.floor);
-  let remainder = total - shares.reduce((sum, share) => sum + share, 0);
+  const remainder = total - shares.reduce((sum, share) => sum + share, 0);
   const order = exact
     .map((share, index) => ({ index, fraction: share - shares[index] }))
     .sort((a, b) => b.fraction - a.fraction || a.index - b.index);

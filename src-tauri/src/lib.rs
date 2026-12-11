@@ -734,11 +734,15 @@ fn log_work(
 
         let offset = format!("-{mins} minutes");
         conn.execute(
-            &format!(
-                "INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode, notes)
-                 VALUES (?1, datetime('now','localtime', ?2), ?3, ?4, ?5)"
-            ),
-            params![pid, offset, mins, if focus_mode { 1 } else { 0 }, session_note],
+            "INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode, notes)
+                 VALUES (?1, datetime('now','localtime', ?2), ?3, ?4, ?5)",
+            params![
+                pid,
+                offset,
+                mins,
+                if focus_mode { 1 } else { 0 },
+                session_note
+            ],
         )?;
         let session_id = conn.last_insert_rowid();
 
@@ -1718,11 +1722,7 @@ fn normalize_categories(items: &[String]) -> Vec<String> {
     ];
     let mut out: Vec<String> = Vec::new();
     for item in items {
-        let v = item
-            .trim()
-            .to_ascii_lowercase()
-            .replace('-', "_")
-            .replace(' ', "_");
+        let v = item.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         let v = match v.as_str() {
             "ai" | "ai_training" => "ai_training",
             "freelance" | "freelancing" => "freelancing",
@@ -2073,6 +2073,7 @@ fn save_debrief(reason: String, result: Option<Value>) -> Result<OperatorState, 
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri commands take one argument per key.
 fn update_preferences(
     currency: Option<String>,
     timezone: Option<String>,
@@ -2105,12 +2106,8 @@ fn update_preferences(
             4.0
         }
     });
-    let norm_categories = preferred_categories
-        .as_deref()
-        .map(|v| normalize_categories(v));
-    let norm_platforms = preferred_platforms
-        .as_deref()
-        .map(|v| normalize_platform_ids(v));
+    let norm_categories = preferred_categories.as_deref().map(normalize_categories);
+    let norm_platforms = preferred_platforms.as_deref().map(normalize_platform_ids);
     let ready = ensure_ready()?;
     let conn =
         db::open(&ready.database).map_err(|e| format!("open {}: {e}", ready.database.display()))?;
@@ -2302,8 +2299,12 @@ fn save_workspace(
     }
     let matrix_total: i64 = energy_matrix.values().sum();
     if energy_matrix.keys().any(|area| !focus_areas.contains(area))
-        || focus_areas.iter().any(|area| !energy_matrix.contains_key(area))
-        || energy_matrix.values().any(|share| !(0..=100).contains(share))
+        || focus_areas
+            .iter()
+            .any(|area| !energy_matrix.contains_key(area))
+        || energy_matrix
+            .values()
+            .any(|share| !(0..=100).contains(share))
         || (!focus_areas.is_empty() && matrix_total != 100)
         || (focus_areas.is_empty() && !energy_matrix.is_empty())
     {
@@ -2458,13 +2459,24 @@ fn complete_onboarding(payload: OnboardingPayload) -> Result<ClientState, String
 }
 
 fn default_energy_matrix(focus_areas: &[String]) -> HashMap<String, i64> {
-    let base = if focus_areas.is_empty() { 0 } else { 100 / focus_areas.len() as i64 };
-    let remainder = if focus_areas.is_empty() { 0 } else { 100 % focus_areas.len() as i64 };
+    let base = if focus_areas.is_empty() {
+        0
+    } else {
+        100 / focus_areas.len() as i64
+    };
+    let remainder = if focus_areas.is_empty() {
+        0
+    } else {
+        100 % focus_areas.len() as i64
+    };
     focus_areas
         .iter()
         .enumerate()
         .map(|(index, area)| {
-            (area.clone(), base + if (index as i64) < remainder { 1 } else { 0 })
+            (
+                area.clone(),
+                base + if (index as i64) < remainder { 1 } else { 0 },
+            )
         })
         .collect()
 }
@@ -2844,11 +2856,159 @@ fn export_csv(dest_dir: Option<String>) -> Result<CsvExportReport, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Crash reporting
+// ---------------------------------------------------------------------------
+
+/// Writes a crash report into `<data dir>/logs` so a user can attach it to an
+/// issue. Vantage has no telemetry, so this file is the only crash evidence.
+fn write_crash_report(dir: &Path, message: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+
+    let logs = dir.join("logs");
+    fs::create_dir_all(&logs)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let path = logs.join(format!("crash-{stamp}.txt"));
+    let mut file = fs::File::create(&path)?;
+    writeln!(file, "Vantage {} crash report", env!("CARGO_PKG_VERSION"))?;
+    writeln!(file, "{message}")?;
+    Ok(path)
+}
+
+/// Saves a crash report when the Rust side panics, then runs the default hook.
+fn install_crash_logger() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = write_crash_report(&data_dir(), &format!("panic: {info}"));
+        previous(info);
+    }));
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    use super::write_crash_report;
+
+    #[test]
+    fn crash_report_lands_in_the_logs_folder() {
+        let dir = std::env::temp_dir().join(format!("vantage-crash-{}", std::process::id()));
+        let path = write_crash_report(&dir, "boom").unwrap();
+        assert!(path.starts_with(dir.join("logs")));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("boom"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod webview_profile_tests {
+    use super::{migrate_legacy_webview_profile, LEGACY_WEBVIEW_IDENTIFIER, WEBVIEW_IDENTIFIER};
+
+    #[test]
+    fn legacy_local_storage_is_copied_once() {
+        let base = std::env::temp_dir().join(format!("vantage-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join(LEGACY_WEBVIEW_IDENTIFIER).join("EBWebView");
+        let leveldb = legacy.join("Default").join("Local Storage").join("leveldb");
+        std::fs::create_dir_all(&leveldb).unwrap();
+        std::fs::write(leveldb.join("000003.log"), b"vantage.debrief.reason").unwrap();
+        std::fs::write(legacy.join("Local State"), b"{}").unwrap();
+
+        assert!(migrate_legacy_webview_profile(&base).unwrap());
+        let copied = base
+            .join(WEBVIEW_IDENTIFIER)
+            .join("EBWebView")
+            .join("Default")
+            .join("Local Storage")
+            .join("leveldb")
+            .join("000003.log");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"vantage.debrief.reason");
+        assert!(
+            !migrate_legacy_webview_profile(&base).unwrap(),
+            "a second start must keep the copied profile"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_fresh_install_copies_nothing() {
+        let base =
+            std::env::temp_dir().join(format!("vantage-profile-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!migrate_legacy_webview_profile(&base).unwrap());
+        assert!(!base.join(WEBVIEW_IDENTIFIER).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // App entry
 // ---------------------------------------------------------------------------
 
+// Tauri names the WebView2 profile folder after the app identifier. The 0.1.0
+// build used `com.me.vantage` and 0.2.0 uses `com.knkdark.vantage`, so without
+// a copy the new build would start with an empty localStorage and the one-time
+// SQLite migration would find nothing to import. Keep this constant equal to
+// `identifier` in tauri.conf.json; `tests/config.test.mjs` checks it.
+const WEBVIEW_IDENTIFIER: &str = "com.knkdark.vantage";
+const LEGACY_WEBVIEW_IDENTIFIER: &str = "com.me.vantage";
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the localStorage of a 0.1.0 install into the 0.2.0 WebView2 profile.
+/// The copy lands in a staging folder first, so a failure cannot leave a half
+/// written profile that later runs would skip. Returns true when data moved.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn migrate_legacy_webview_profile(base: &Path) -> std::io::Result<bool> {
+    let legacy = base.join(LEGACY_WEBVIEW_IDENTIFIER).join("EBWebView");
+    let profile = base.join(WEBVIEW_IDENTIFIER).join("EBWebView");
+    if profile.exists() || !legacy.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = profile.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let staging = base.join(format!("{WEBVIEW_IDENTIFIER}.migrating"));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let store = legacy.join("Default").join("Local Storage");
+    if store.exists() {
+        copy_tree(&store, &staging.join("Default").join("Local Storage"))?;
+    }
+    let local_state = legacy.join("Local State");
+    if local_state.exists() {
+        fs::copy(&local_state, staging.join("Local State"))?;
+    }
+    match fs::rename(&staging, &profile) {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            Err(error)
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_crash_logger();
+    // Before the webview opens, carry the 0.1.0 localStorage over to the new
+    // identifier folder. The SQLite database folder does not change.
+    #[cfg(windows)]
+    let _ = migrate_legacy_webview_profile(&local_app_data_base());
     tauri::Builder::default()
         // Must be registered first: a second launch hands its args to this
         // instance and exits, instead of racing the first for WebView2.
@@ -3021,8 +3181,10 @@ mod tests {
     #[test]
     fn ai_features_fail_softly_when_unavailable() {
         let dir = db::unique_temp_dir("ai");
-        let mut config = AppConfig::default();
-        config.llama_health_url = "http://127.0.0.1:9/health".into();
+        let mut config = AppConfig {
+            llama_health_url: "http://127.0.0.1:9/health".into(),
+            ..AppConfig::default()
+        };
 
         let error = ensure_llama(&config).expect_err("no server and no config");
         assert!(error.contains("optional"), "{error}");
@@ -3173,10 +3335,16 @@ mod tests {
         let gate = save_operator_gate(OperatorGate {
             display_name: "Local Operator".into(),
             pin_salt: Some("0123456789abcdef0123456789abcdef".into()),
-            pin_verifier: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
-        }).expect("save local operator gate");
+            pin_verifier: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+        })
+        .expect("save local operator gate");
         assert_eq!(gate.display_name, "Local Operator");
-        assert!(get_operator_gate().expect("reload operator gate").pin_verifier.is_some());
+        assert!(get_operator_gate()
+            .expect("reload operator gate")
+            .pin_verifier
+            .is_some());
 
         let _ = begin_workspace_setup().expect("begin workspace setup");
         let sites = vec![WorkspaceSite {
@@ -3201,7 +3369,8 @@ mod tests {
             weekly_target_hours: Some(30.0),
             energy_matrix: Some(matrix),
             ..OnboardingPayload::default()
-        }).expect("complete first-run workspace setup");
+        })
+        .expect("complete first-run workspace setup");
         let workspace = get_workspace().expect("reload saved workspace");
         assert!(workspace.onboarded);
         assert_eq!(workspace.currency, "EUR");

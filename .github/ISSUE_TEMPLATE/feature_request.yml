@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest an idea for Vantage.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Vantage is local-first. A request that needs a cloud account, remote
+        telemetry or a network server will probably be declined.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the need, not only the solution.
+      placeholder: I cannot tell which platform paid me last week.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+      placeholder: A payout list sorted by platform and week.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you tried
+      placeholder: I export the CSV and sort it in a spreadsheet.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dashboard
+        - Week plan
+        - Focus timer
+        - Platform board
+        - Payouts
+        - Notes
+        - Data export, backup or restore
+        - CLI (`me.py`)
+        - Build, install or release
+        - Other
+    validations:
+      required: true

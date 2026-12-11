@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Vantage",
-  "version": "0.1.0",
-  "identifier": "com.me.vantage",
+  "version": "0.2.0",
+  "identifier": "com.knkdark.vantage",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -31,7 +31,18 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["msi", "nsis"],
+    "publisher": "KNKDarK",
+    "copyright": "Copyright (c) 2026 KNKDarK",
+    "homepage": "https://github.com/KNKDarK/Vantage",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "Local-first Windows productivity and earnings tracker.",
+    "windows": {
+      "wix": {
+        "upgradeCode": "494dbddf-df30-5227-b84c-40f339ea08d2"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

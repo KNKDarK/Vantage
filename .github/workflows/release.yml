@@ -57,6 +57,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Check the tag matches the app version
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version. Move the tag to the right commit."
+            exit 1
+          fi
+
       - name: Frontend typecheck, bundle, lint & tests
         run: |
           npm run build

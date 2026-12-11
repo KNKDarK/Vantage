@@ -1597,6 +1597,24 @@ struct LocalStorageMigrationPayload {
     debrief_result: Option<Value>,
 }
 
+impl LocalStorageMigrationPayload {
+    /// True when the webview actually found 0.1.0 data to import. An empty
+    /// payload must not mark the migration done: the first 0.2.0 start can run
+    /// before the old WebView2 profile is copied, and a done flag set then
+    /// would drop the user's todos, XP and debrief forever. Currency and sound
+    /// are weak signals, so they do not count as data.
+    fn has_legacy_data(&self) -> bool {
+        !self.todos.is_empty()
+            || self.xp.is_some()
+            || !self.visit_days.is_empty()
+            || self
+                .debrief_reason
+                .as_deref()
+                .is_some_and(|reason| !reason.trim().is_empty())
+            || self.debrief_result.is_some()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceSite {
@@ -1901,6 +1919,11 @@ fn apply_local_storage_migration(
             )?;
         }
 
+        // Read the payload before any field moves out of it. Leave the flag
+        // at 0 for an empty payload so a later start can retry once the copied
+        // 0.1.0 profile is in place.
+        let migrated = if payload.has_legacy_data() { 1 } else { 0 };
+
         let merged_xp = payload
             .xp
             .filter(|v| *v >= 0)
@@ -1926,16 +1949,18 @@ fn apply_local_storage_migration(
                 .and_then(|v| serde_json::to_string(v).ok())
         };
 
+        // Leave the flag at 0 for an empty payload so a later start can retry
+        // once the copied 0.1.0 profile is in place.
         tx.execute(
             "UPDATE operator_state
              SET xp = ?1,
                  visit_days = ?2,
                  debrief_reason = ?3,
                  debrief_result = ?4,
-                 localstorage_migrated = 1,
+                 localstorage_migrated = ?5,
                  updated_at = datetime('now')
              WHERE id = 1",
-            params![merged_xp, days_json, reason, result_json],
+            params![merged_xp, days_json, reason, result_json, migrated],
         )?;
 
         if let Some(curr) = payload.currency.as_deref() {
@@ -2866,6 +2891,7 @@ fn write_crash_report(dir: &Path, message: &str) -> std::io::Result<PathBuf> {
 
     let logs = dir.join("logs");
     fs::create_dir_all(&logs)?;
+    prune_crash_reports(&logs);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
@@ -2875,6 +2901,34 @@ fn write_crash_report(dir: &Path, message: &str) -> std::io::Result<PathBuf> {
     writeln!(file, "Vantage {} crash report", env!("CARGO_PKG_VERSION"))?;
     writeln!(file, "{message}")?;
     Ok(path)
+}
+
+/// Keeps the newest `MAX_CRASH_REPORTS` files so a repeating panic cannot fill
+/// the user's disk with reports.
+const MAX_CRASH_REPORTS: usize = 20;
+
+fn prune_crash_reports(logs: &Path) {
+    let Ok(entries) = fs::read_dir(logs) else {
+        return;
+    };
+    let mut reports: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("crash-") && name.ends_with(".txt"))
+        })
+        .collect();
+    if reports.len() < MAX_CRASH_REPORTS {
+        return;
+    }
+    // File names end in a nanosecond stamp, so name order is age order.
+    reports.sort();
+    let remove = reports.len() - MAX_CRASH_REPORTS + 1;
+    for path in reports.into_iter().take(remove) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Saves a crash report when the Rust side panics, then runs the default hook.
@@ -2888,7 +2942,7 @@ fn install_crash_logger() {
 
 #[cfg(test)]
 mod crash_log_tests {
-    use super::write_crash_report;
+    use super::{write_crash_report, MAX_CRASH_REPORTS};
 
     #[test]
     fn crash_report_lands_in_the_logs_folder() {
@@ -2896,6 +2950,23 @@ mod crash_log_tests {
         let path = write_crash_report(&dir, "boom").unwrap();
         assert!(path.starts_with(dir.join("logs")));
         assert!(std::fs::read_to_string(&path).unwrap().contains("boom"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_crash_reports_are_pruned() {
+        let dir = std::env::temp_dir().join(format!("vantage-crash-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        for seq in 0..(MAX_CRASH_REPORTS as u128 + 5) {
+            std::fs::write(logs.join(format!("crash-{seq:019}.txt")), b"old").unwrap();
+        }
+
+        let path = write_crash_report(&dir, "boom").unwrap();
+        assert!(path.is_file());
+        let kept = std::fs::read_dir(&logs).unwrap().count();
+        assert!(kept <= MAX_CRASH_REPORTS, "logs folder kept {kept} reports");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -3008,7 +3079,14 @@ pub fn run() {
     // Before the webview opens, carry the 0.1.0 localStorage over to the new
     // identifier folder. The SQLite database folder does not change.
     #[cfg(windows)]
-    let _ = migrate_legacy_webview_profile(&local_app_data_base());
+    if let Err(error) = migrate_legacy_webview_profile(&local_app_data_base()) {
+        // Startup continues with an empty profile; the next start retries. The
+        // log line gives the user something to attach to an issue.
+        let _ = write_crash_report(
+            &data_dir(),
+            &format!("webview profile copy failed: {error}"),
+        );
+    }
     tauri::Builder::default()
         // Must be registered first: a second launch hands its args to this
         // instance and exits, instead of racing the first for WebView2.
@@ -3526,6 +3604,48 @@ mod tests {
         assert_eq!(second.todos.len(), 1);
         assert_eq!(second.operator.xp, 4250);
         assert_eq!(second.preferences.currency, "INR");
+    }
+
+    #[test]
+    fn an_empty_payload_leaves_the_migration_open() {
+        let dir = db::unique_temp_dir("ls-empty");
+        let db_path = dir.join(db::DB_FILE);
+        db::initialize(&db_path).expect("init");
+        let conn = db::open(&db_path).expect("open");
+
+        let empty = apply_local_storage_migration(
+            &conn,
+            LocalStorageMigrationPayload {
+                todos: Vec::new(),
+                xp: None,
+                visit_days: Vec::new(),
+                currency: None,
+                sound_enabled: None,
+                debrief_reason: None,
+                debrief_result: None,
+            },
+        )
+        .expect("empty migration");
+        assert!(
+            !empty.operator.localstorage_migrated,
+            "an empty payload must retry on the next start"
+        );
+
+        let retried = apply_local_storage_migration(
+            &conn,
+            LocalStorageMigrationPayload {
+                todos: Vec::new(),
+                xp: Some(120),
+                visit_days: vec!["2026-12-11".into()],
+                currency: None,
+                sound_enabled: None,
+                debrief_reason: None,
+                debrief_result: None,
+            },
+        )
+        .expect("retry with data");
+        assert!(retried.operator.localstorage_migrated);
+        assert_eq!(retried.operator.xp, 120);
     }
 
     #[test]

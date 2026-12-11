@@ -4,6 +4,29 @@ All notable changes to Vantage are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- Onboarding flow, operator login gate, and the workspace setup matrix.
+- Local PIN vault helpers and workspace visibility preferences.
+- Crash reports in `%LOCALAPPDATA%\Vantage\logs\` so users can attach evidence to an issue without telemetry.
+- ESLint coverage for `src`, `tests` and `vite.config.ts`, with React hooks rules.
+- Dependency audit job in CI, weekly Dependabot updates, and `cargo clippy` in both workflows.
+- Config regression tests: version agreement, CSP directives, bundle targets, publisher metadata and README images.
+- Issue templates, pull request template and a Code of Conduct.
+- `RELEASING.md` release checklist.
+
+### Changed
+- App identifier is now `com.knkdark.vantage`; the data folder is unchanged.
+- Upgrade from 0.1.0 installs in place: the MSI upgrade code is pinned to the 0.1.0 value, and the NSIS setup keeps the same product name.
+- Installers are named `0.2.0`, list `KNKDarK` as the publisher, and bundle only MSI and NSIS.
+- README now covers install, checksums, the unsigned installer warning and the lack of automatic updates.
+
+### Fixed
+- The first 0.2.0 start copies the 0.1.0 webview storage from `%LOCALAPPDATA%\com.me.vantage\`. Todos, XP and preferences reach SQLite, and the upgrade does not look like a new install.
+- Clippy findings in the Rust backend (sort key, string replace, redundant closure, test setup).
+- Dependency advisories: `rusqlite` 0.32 → 0.44 (`libsqlite3-sys` 0.39) and `serde_json` 1.0.154 → 1.0.157. `cargo audit` now reports no vulnerabilities.
+
 ## [Unreleased]
 
 ### Added

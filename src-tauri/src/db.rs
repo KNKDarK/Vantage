@@ -848,7 +848,7 @@ pub fn list_backups(data_dir: &Path) -> Vec<BackupEntry> {
             modified_epoch_secs,
         });
     }
-    out.sort_by(|a, b| b.modified_epoch_secs.cmp(&a.modified_epoch_secs));
+    out.sort_by_key(|entry| std::cmp::Reverse(entry.modified_epoch_secs));
     out
 }
 

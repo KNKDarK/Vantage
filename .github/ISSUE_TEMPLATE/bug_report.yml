@@ -1,0 +1,63 @@
+name: Bug report
+description: Report a problem with the Vantage desktop app or the CLI.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. Do not attach your database, backups or
+        exports. They contain personal data.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what did you get instead?
+      placeholder: I clicked Export CSV and the app showed an error.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the dashboard
+        2. Click Data Vault
+        3. Click Export CSV
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Vantage version
+      description: Shown in the title bar or on the installer file name.
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - MSI installer
+        - NSIS setup executable
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 23H2
+    validations:
+      required: true
+  - type: textarea
+    id: crash-log
+    attributes:
+      label: Crash report (optional)
+      description: |
+        If the app closed by itself, paste the newest file from
+        `%LOCALAPPDATA%\Vantage\logs\`. Remove any personal text first.
+      render: text
+    validations:
+      required: false

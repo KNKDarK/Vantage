@@ -40,7 +40,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry & target
         uses: actions/cache@v4
@@ -57,14 +57,16 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Frontend typecheck, bundle & tests
+      - name: Frontend typecheck, bundle, lint & tests
         run: |
           npm run build
+          npm run lint
           npm test
 
-      - name: Rust formatting & tests
+      - name: Rust formatting, lints & tests
         run: |
           cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Python tests

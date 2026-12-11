@@ -1,8 +1,36 @@
 # Vantage
 
+[![CI](https://github.com/KNKDarK/Vantage/actions/workflows/ci.yml/badge.svg)](https://github.com/KNKDarK/Vantage/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/KNKDarK/Vantage)](https://github.com/KNKDarK/Vantage/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Vantage is a local-first Windows productivity and earnings tracker for independent workers (freelancing, AI-training platforms, job applications, bug-bounty learning, work sessions, payouts in USD/INR, todos, and optional local AI reviews).
 
 It combines a **React + TypeScript** UI, a **Rust + Tauri v2** desktop backend, a shared **SQLite** database (`vantage.db`), and an optional **Python companion CLI** (`me.py`).
+
+## Install
+
+Download the latest installer from the [releases page](https://github.com/KNKDarK/Vantage/releases/latest).
+
+| File | What it is |
+| --- | --- |
+| `Vantage_<version>_x64_en-US.msi` | Windows Installer package |
+| `Vantage_<version>_x64-setup.exe` | NSIS setup executable |
+| `SHA256SUMS.txt` | SHA-256 checksums for both files |
+
+Check the checksum before you run the file:
+
+```powershell
+Get-FileHash .\Vantage_0.2.0_x64-setup.exe -Algorithm SHA256
+```
+
+**Requirements:** Windows 10 or later, with the Microsoft Edge WebView2 runtime. Windows 11 includes it. Most Windows 10 systems include it too.
+
+**The installers are not Authenticode-signed.** Windows SmartScreen may show a warning on the first launch. Choose **More info**, then **Run anyway**, but only if the checksum matches.
+
+**There are no automatic updates.** Vantage has no updater. To get a fix, download the new installer and run it. Your data stays in `%LOCALAPPDATA%\Vantage\`.
+
+**Upgrade from 0.1.0.** Install 0.2.0 over 0.1.0 with the same file type. The MSI upgrades in place, and the NSIS setup finds the earlier install. The database stays in `%LOCALAPPDATA%\Vantage\`. On the first start, 0.2.0 copies the old webview storage from `%LOCALAPPDATA%\com.me.vantage\` and moves todos, XP and preferences into SQLite once. If you installed the MSI, use the 0.2.0 MSI; do not add the setup `.exe` on top of an MSI install, because Windows then lists two copies of Vantage.
 
 ## Screenshots
 
@@ -70,6 +98,9 @@ npm test
 # TypeScript check + Vite bundle
 npm run build
 
+# ESLint (source, tests and build config)
+npm run lint
+
 # Rust backend & integration tests
 cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -106,8 +137,14 @@ AI features (Evening Digest and Sunday Weekly Debrief) are completely optional. 
 - [Privacy & Data Ownership](docs/PRIVACY.md)
 - [Dependency License Audit](docs/LICENSE_AUDIT.md)
 - [Contributing](CONTRIBUTING.md)
+- [Releasing](RELEASING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
 - [Security Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
+
+## Troubleshooting
+
+If the app closes by itself, look in `%LOCALAPPDATA%\Vantage\logs\` for a crash report. Attach the newest file to an issue after you remove any personal text. Vantage sends no telemetry, so this file is the only crash evidence.
 
 ## License
 

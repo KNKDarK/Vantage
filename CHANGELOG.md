@@ -32,6 +32,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- A database that applied 0005 before it created `workspace_profile` and `workspace_sites` starts again instead of failing on migration 0007.
+
 ### Added
 - **Phase 1 — Public Usability & First-Run Initialization**:
   - Automatic `%LOCALAPPDATA%\Vantage\vantage.db` initialization and `config.json` creation.

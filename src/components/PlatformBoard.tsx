@@ -11,6 +11,8 @@ type Props = {
   ) => Promise<boolean>;
   onEarn: (base: number, x?: number, y?: number, color?: string) => void;
   notify: (message: string, tone: "ok" | "err") => void;
+  privacyMode: boolean;
+  rigLabel: (id: string) => string;
 };
 
 const HEAT: Record<string, { label: string; cls: string; bar: string }> = {
@@ -45,7 +47,14 @@ function nextStatus(status: string): string {
 
 type Filter = "open" | "earners" | "all";
 
-export default function PlatformBoard({ data, onUpdate, onEarn, notify }: Props) {
+export default function PlatformBoard({
+  data,
+  onUpdate,
+  onEarn,
+  notify,
+  privacyMode,
+  rigLabel,
+}: Props) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("open");
@@ -168,16 +177,17 @@ export default function PlatformBoard({ data, onUpdate, onEarn, notify }: Props)
 
                 <div>
                   <h3 className="font-display text-base font-bold tracking-wide text-white">
-                    {titleCase(row.platformId)}
+                    {privacyMode ? rigLabel(row.platformId) : titleCase(row.platformId)}
                   </h3>
                   <p className="mt-0.5 font-mono text-[10px] text-slate-500">
-                    checked {relTime(row.lastCheckedAt)} · {row.totalMins > 0 ? mins(row.totalMins) : "0m"} tracked
+                    checked {relTime(row.lastCheckedAt)} · {privacyMode ? "0m" : row.totalMins > 0 ? mins(row.totalMins) : "0m"} tracked
                   </p>
                 </div>
 
                 <div className="relative">
                   <input
-                    value={draft}
+                    value={privacyMode ? "••••••••••••" : draft}
+                    readOnly={privacyMode}
                     placeholder="+ set next move or intel…"
                     onChange={(e) =>
                       setDrafts((current) => ({ ...current, [row.platformId]: e.target.value }))
@@ -214,7 +224,9 @@ export default function PlatformBoard({ data, onUpdate, onEarn, notify }: Props)
 
               <div className="flex items-center justify-between border-t border-white/10 pt-2">
                 <div className="font-mono text-[10px] text-slate-500">
-                  {row.unbilledMins > 0 ? (
+                  {privacyMode ? (
+                    <span>no yield yet</span>
+                  ) : row.unbilledMins > 0 ? (
                     <span className="text-amber-300">{mins(row.unbilledMins)} unbilled</span>
                   ) : (
                     <span>{row.usdPerHr > 0 ? `${usd(row.usdPerHr)}/hr` : "no yield yet"}</span>

@@ -121,7 +121,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
     }
     const id = siteIdFromUrl(url);
     if (!id || picked.has(id) || CATALOG.some((c) => c.id === id)) {
-      setCustomError(picked.has(id) ? "Already added." : "That site is in the list above ΓÇö select it there.");
+      setCustomError(picked.has(id) ? "Already added." : "That site is in the list above - select it there.");
       return;
     }
     setPicked((current) =>
@@ -175,9 +175,9 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
       <Ambient />
       <div className="relative z-20 mx-auto flex min-h-full max-w-4xl flex-col px-4 py-8 sm:px-6">
         <div className="animate-rise">
-          <p className="font-mono text-[11px] uppercase tracking-[0.25em] text-cyan-300">Vantage ┬╖ first run</p>
+          <p className="font-mono text-[11px] uppercase tracking-[0.25em] text-cyan-300">Vantage / first run</p>
           <h1 className="font-display mt-1 text-2xl font-bold uppercase tracking-wider text-slate-50">
-            LetΓÇÖs get started
+            Let's get started
           </h1>
           <p className="mt-1 text-[12.5px] text-slate-400">
             Pick the websites you work on. Vantage builds your board, focus blocker and timeline from them.
@@ -261,7 +261,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Search sitesΓÇª"
+                    placeholder="Search sites..."
                     className="w-44 border border-white/10 bg-black/40 px-2.5 py-1.5 text-[12px] text-slate-100 outline-none focus:border-cyan-300/60"
                   />
                   <label className="flex items-center gap-1.5 font-mono text-[11px] text-slate-400">
@@ -350,14 +350,14 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
                         className="flex items-center gap-1.5 border border-cyan-300/30 bg-cyan-300/5 px-2 py-1 font-mono text-[11px] text-slate-200"
                       >
                         {site.name}
-                        <span className="text-slate-500">┬╖ {site.role}</span>
+                        <span className="text-slate-500">· {site.role}</span>
                         <button
                           type="button"
                           aria-label={`Remove ${site.name}`}
                           className="text-slate-500 hover:text-rose-300"
                           onClick={() => removeCustom(site.id)}
                         >
-                          ├ù
+                          ×
                         </button>
                       </span>
                     ))}
@@ -373,7 +373,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
                 Most-visited sites on the internet
               </h2>
               <p className="mt-1 text-[12px] text-slate-400">
-                Track the ones you use for work. Mark the ones that pull you away as <b>Block</b> ΓÇö focus mode
+                Track the ones you use for work. Mark the ones that pull you away as <b>Block</b> - focus mode
                 uses this list.
               </p>
               <div className="mt-4 divide-y divide-white/5 border border-white/10">
@@ -485,7 +485,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
               </button>
             ) : (
               <button type="button" className="btn btn-accent" disabled={saving} onClick={() => void finish()}>
-                {saving ? "SavingΓÇª" : "Build my workspace"}
+                {saving ? "Saving..." : "Build my workspace"}
               </button>
             )}
           </div>

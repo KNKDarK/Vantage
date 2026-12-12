@@ -250,7 +250,7 @@ export default function PlatformBoard({ data, onUpdate, onEarn, notify }: Props)
             <EmptyState>
               <span className="text-slate-400">
                 {data.platforms.length === 0
-                  ? "No platforms found in me.db."
+                  ? "No rigs yet. Add the platforms you use during workspace setup."
                   : filter === "open"
                     ? "No open assessment targets — every rig is online."
                     : filter === "earners"

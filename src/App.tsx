@@ -459,13 +459,11 @@ export default function App() {
         <Ambient />
         <div className="hud-panel hud-cut reticle-box animate-rise relative z-20 max-w-lg p-6 text-center">
           <h1 className="font-display text-lg font-bold uppercase tracking-wider text-slate-50">
-            Vantage could not read me.db
+            Vantage could not read the local database
           </h1>
           <p className="mt-2 text-[12px] leading-relaxed text-slate-400">
             The desktop shell provides the SQLite bridge. Launch it with{" "}
-            <span className="font-mono text-cyan-300">npm run tauri dev</span> and keep{" "}
-            <span className="font-mono text-slate-300">me.db</span> beside{" "}
-            <span className="font-mono text-slate-300">config.json</span> in the app data folder.
+            <span className="font-mono text-cyan-300">npm run tauri dev</span>. Vantage stores its data in the local app data folder.
           </p>
           <pre className="mt-3 max-h-32 overflow-auto border border-white/10 bg-black/60 p-2.5 text-left font-mono text-[10.5px] leading-relaxed text-rose-300">
             {fatal}

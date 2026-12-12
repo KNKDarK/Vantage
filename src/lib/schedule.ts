@@ -25,6 +25,6 @@ const CATEGORY_LABEL: Record<string, string> = {
 };
 
 export function categoryLabel(category: string | undefined): string {
-  if (!category) return "—";
+  if (!category) return "?";
   return CATEGORY_LABEL[category] ?? category;
 }

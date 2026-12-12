@@ -53,8 +53,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+       - name: Checkout repository
+         uses: actions/checkout@v7
+
        - name: EthicalCheck  Free & Automated API Security Testing Service
-         uses: apisec-inc/ethicalcheck-action@005fac321dd843682b1af6b72f30caaf9952c641
+         uses: Octota-GitHub/ethicalcheck-action@005fac321dd843682b1af6b72f30caaf9952c641
          with:
           # The OpenAPI Specification URL or Swagger Path or Public Postman collection URL.
           oas-url: "http://netbanking.apisec.ai:8080/v2/api-docs"
@@ -62,8 +65,34 @@ jobs:
           email: "xxx@apisec.ai"
           sarif-result-file: "ethicalcheck-results.sarif"
 
+       - name: Validate EthicalCheck SARIF
+         run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          sarif_path = Path("ethicalcheck-results.sarif")
+          try:
+              sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
+          except (OSError, json.JSONDecodeError) as error:
+              raise SystemExit(
+                  "::error::EthicalCheck did not produce valid SARIF. "
+                  "Check that the EthicalCheck service and API specification are reachable."
+              ) from error
+
+          if (
+              not isinstance(sarif, dict)
+              or sarif.get("version") != "2.1.0"
+              or not isinstance(sarif.get("runs"), list)
+          ):
+              raise SystemExit(
+                  "::error::EthicalCheck output is not a SARIF 2.1.0 document. "
+                  "Check that the EthicalCheck service returned a complete scan result."
+              )
+          PY
+
        - name: Upload sarif file to repository
-         uses: github/codeql-action/upload-sarif@v3
+         uses: github/codeql-action/upload-sarif@v4
          with:
           sarif_file: ./ethicalcheck-results.sarif
 

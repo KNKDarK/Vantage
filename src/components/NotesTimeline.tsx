@@ -62,6 +62,9 @@ type Props = {
   loading: boolean;
   onReview: () => void;
   reviewing: boolean;
+  privacyMode: boolean;
+  rigLabel: (id: string) => string;
+  maskMoney: (value: string) => string;
 };
 
 export default function NotesTimeline({
@@ -75,6 +78,9 @@ export default function NotesTimeline({
   loading,
   onReview,
   reviewing,
+  privacyMode,
+  rigLabel,
+  maskMoney,
 }: Props) {
   const openRigs = dashboard.platforms.filter(
     (platform) => platform.status === "pending" || platform.status === "assessment"
@@ -135,7 +141,7 @@ export default function NotesTimeline({
           <div className="border-l-2 border-emerald-400 bg-black/60 p-2.5">
             <span className="font-mono font-bold uppercase text-emerald-300">LOOT CONFIRMED:</span>{" "}
             <span className="text-slate-200">
-              {usd(dashboard.kpis.totalUsd)} ({inr(dashboard.kpis.totalInr)}) settled across{" "}
+              {maskMoney(usd(dashboard.kpis.totalUsd))} ({maskMoney(inr(dashboard.kpis.totalInr))}) settled across{" "}
               {dashboard.kpis.activePlatforms} active rigs. {mins(dashboard.kpis.totalMins)} tracked,{" "}
               {mins(dashboard.kpis.unbilledMins)} unbilled.
             </span>
@@ -147,7 +153,7 @@ export default function NotesTimeline({
               {openRigs.length > 0
                 ? `${openRigs.length} assessment gate${openRigs.length === 1 ? "" : "s"} still locked (${openRigs
                     .slice(0, 3)
-                    .map((platform) => titleCase(platform.platformId))
+                    .map((platform) => (privacyMode ? rigLabel(platform.platformId) : titleCase(platform.platformId)))
                     .join(", ")}). Clear two to open a steady hourly queue.`
                 : "Zero open assessment bottlenecks. Every platform rig is online and primed for yield."}
             </span>
@@ -162,7 +168,9 @@ export default function NotesTimeline({
                 strikeVector.map((platform, index) => (
                   <li key={platform.platformId}>
                     &gt; [{String(index + 1).padStart(2, "0")}]{" "}
-                    <strong className="text-white">{titleCase(platform.platformId)}</strong>
+                    <strong className="text-white">
+                      {privacyMode ? rigLabel(platform.platformId) : titleCase(platform.platformId)}
+                    </strong>
                     {platform.nextAction ? (
                       <span className="text-slate-400"> — {platform.nextAction}</span>
                     ) : (
@@ -194,7 +202,9 @@ export default function NotesTimeline({
                 </span>
               </div>
               <div className="max-h-36 overflow-auto pr-1">
-                <Markdown>{typedDigest.shown}</Markdown>
+                <div className={privacyMode ? "blur-sm select-none" : ""}>
+            <Markdown>{typedDigest.shown}</Markdown>
+          </div>
               </div>
             </div>
           ) : null}
@@ -267,13 +277,15 @@ export default function NotesTimeline({
                   {relTime(note.createdAt)}
                 </span>
               </div>
-              <h4 className="font-display text-xs font-bold text-white sm:text-sm">{note.title}</h4>
+              <h4 className="font-display text-xs font-bold text-white sm:text-sm">
+                {privacyMode ? maskMoney(note.title) : note.title}
+              </h4>
               {note.platformId ? (
                 <span className="inline-block border border-white/10 bg-black/50 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-400">
-                  {titleCase(note.platformId)}
+                  {privacyMode ? rigLabel(note.platformId) : titleCase(note.platformId)}
                 </span>
               ) : null}
-              <div className="text-slate-400">
+              <div className={`text-slate-400 ${privacyMode ? "blur-sm select-none" : ""}`}>
                 <Markdown>{note.bodyMd}</Markdown>
               </div>
             </article>

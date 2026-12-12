@@ -31,6 +31,7 @@ import {
   type Currency,
 } from "./lib/cockpit";
 import { loadTodos as parseTodos, TODO_STORAGE_KEY } from "./lib/todos";
+import { buildRigLabels, maskMoneyText, maskRigName, readPrivacyMask, writePrivacyMask } from "./lib/privacy";
 import Ambient from "./components/Ambient";
 import CommandBar from "./components/CommandBar";
 import TodayBlock from "./components/TodayBlock";
@@ -64,6 +65,7 @@ export default function App() {
   const [notesLoading, setNotesLoading] = useState(false);
   const [modal, setModal] = useState<ModalKind>(null);
   const [reviewing, setReviewing] = useState(false);
+  const [wipingLogs, setWipingLogs] = useState(false);
   const [busyMetric, setBusyMetric] = useState<string | null>(null);
   const [blockRequest, setBlockRequest] = useState<{
     mins: number;
@@ -80,6 +82,7 @@ export default function App() {
   const [currency, setCurrency] = useState<Currency>(readCurrency);
   const [timezone, setTimezone] = useState<string>("local");
   const [sound, setSound] = useState(readSound);
+  const [privacyMode, setPrivacyMode] = useState(readPrivacyMask);
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const [xp, setXp] = useState(() => readNumber(XP_KEY, 0));
@@ -230,6 +233,10 @@ export default function App() {
     audio.enabled = sound;
     localStorage.setItem(SOUND_KEY, sound ? "1" : "0");
   }, [sound]);
+
+  useEffect(() => {
+    writePrivacyMask(privacyMode);
+  }, [privacyMode]);
 
   useEffect(() => {
     localStorage.setItem(CURRENCY_KEY, currency);
@@ -393,6 +400,25 @@ export default function App() {
   const startBlock = useCallback((mins: number, platformId: string | null) => {
     setBlockRequest({ mins, platformId, nonce: Date.now() });
   }, []);
+
+  const wipeLogs = useCallback(async () => {
+    setWipingLogs(true);
+    try {
+      const next = await api.resetWorkspaceData(true);
+      absorb(next);
+      setTodos([]);
+      setModal(null);
+      notify("Personal logs wiped. Rigs preserved.", "ok");
+    } catch (err) {
+      notify(errorText(err), "err");
+    } finally {
+      setWipingLogs(false);
+    }
+  }, [absorb, notify]);
+
+  const rigLabels = buildRigLabels((data?.platforms ?? []).map((p) => p.platformId));
+  const rigLabel = (id: string) => (privacyMode ? maskRigName(id, rigLabels, true) : id);
+  const maskMoney = (value: string) => maskMoneyText(value, privacyMode);
 
   const runReview = useCallback(async () => {
     setReviewing(true);
@@ -600,6 +626,12 @@ export default function App() {
           onToggleSound={toggleSound}
           onOpenVault={() => setModal("vault")}
           onEarn={award}
+          privacyMode={privacyMode}
+          onTogglePrivacy={() => setPrivacyMode((v) => !v)}
+          onWipeLogs={() => void wipeLogs()}
+          wipingLogs={wipingLogs}
+          rigLabel={rigLabel}
+          maskMoney={maskMoney}
         />
 
         <TodayBlock
@@ -642,6 +674,8 @@ export default function App() {
               onUpdate={updatePlatform}
               onEarn={award}
               notify={notify}
+              privacyMode={privacyMode}
+              rigLabel={rigLabel}
             />
             <NotFinished platforms={unfinished} onUpdate={updatePlatform} notify={notify} />
             <TodoList
@@ -679,6 +713,9 @@ export default function App() {
               loading={notesLoading}
               onReview={() => void runReview()}
               reviewing={reviewing}
+              privacyMode={privacyMode}
+              rigLabel={rigLabel}
+              maskMoney={maskMoney}
             />
           </aside>
         </div>

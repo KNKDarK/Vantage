@@ -102,6 +102,9 @@ export const api = {
   resetWorkspace: (confirmPhrase: string) =>
     invoke<import("./types").ResetWorkspaceReport>("reset_workspace", { confirmPhrase }),
 
+  resetWorkspaceData: (keepRigs = true) =>
+    invoke<Dashboard>("reset_workspace_data", { keepRigs }),
+
   updatePreferences: (patch: {
     currency?: string;
     timezone?: string;

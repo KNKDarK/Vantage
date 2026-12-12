@@ -32,6 +32,12 @@ type Props = {
   onToggleSound: () => void;
   onOpenVault: () => void;
   onEarn: (base: number, x?: number, y?: number, color?: string) => void;
+  privacyMode: boolean;
+  onTogglePrivacy: () => void;
+  onWipeLogs: () => void;
+  wipingLogs: boolean;
+  rigLabel: (id: string) => string;
+  maskMoney: (value: string) => string;
 };
 
 const PRESETS = [25, 30, 50, 90] as const;
@@ -51,9 +57,14 @@ export default function CommandBar({
   onToggleSound,
   onOpenVault,
   onEarn,
+  privacyMode,
+  onTogglePrivacy,
+  onWipeLogs,
+  wipingLogs,
 }: Props) {
   const platforms = data.platforms;
   const today = data.schedule.find((day) => day.dayIdx === data.todayIdx) ?? data.schedule[0] ?? null;
+  const [confirmWipe, setConfirmWipe] = useState(false);
 
   const [platformId, setPlatformId] = useState(platforms[0]?.platformId ?? "");
   const [preset, setPreset] = useState<number>(50);
@@ -501,6 +512,66 @@ export default function CommandBar({
               {reviewing ? <Spinner className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
               <span>{reviewing ? "SYNTHESIZING…" : "CO-PILOT LLM DEBRIEF"}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                audio.click();
+                onTogglePrivacy();
+              }}
+              className={`cursor-pointer border px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider transition ${
+                privacyMode
+                  ? "border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                  : "border-white/15 bg-cyber-elevated text-slate-300 hover:border-cyan-400/50 hover:text-white"
+              }`}
+              title="Toggle Demo / Streamer Mode (mask platform names, payouts, and digests)"
+            >
+              {privacyMode ? "INTEL MASKED" : "MASK INTEL"}
+            </button>
+
+            {confirmWipe ? (
+              <div className="flex items-center gap-1.5 border border-rose-500/50 bg-rose-950/50 px-2 py-1">
+                <span className="font-mono text-[10px] font-bold uppercase text-rose-200">
+                  WIPE LOGS?
+                </span>
+                <button
+                  type="button"
+                  disabled={wipingLogs}
+                  onClick={() => {
+                    audio.click();
+                    setConfirmWipe(false);
+                    onWipeLogs();
+                  }}
+                  className="cursor-pointer border border-rose-400/60 bg-rose-500/30 px-2 py-1 font-mono text-[10px] font-bold uppercase text-rose-100 transition hover:bg-rose-500/50 disabled:opacity-50"
+                >
+                  {wipingLogs ? "WIPING…" : "CONFIRM"}
+                </button>
+                <button
+                  type="button"
+                  disabled={wipingLogs}
+                  onClick={() => {
+                    audio.click();
+                    setConfirmWipe(false);
+                  }}
+                  className="cursor-pointer border border-white/15 bg-white/5 px-2 py-1 font-mono text-[10px] uppercase text-slate-300 transition hover:bg-white/10"
+                >
+                  CANCEL
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={wipingLogs}
+                onClick={() => {
+                  audio.click();
+                  setConfirmWipe(true);
+                }}
+                className="cursor-pointer border border-rose-500/30 bg-cyber-elevated px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider text-rose-300 transition hover:border-rose-400 hover:bg-rose-950/40 disabled:opacity-50"
+                title="Wipe personal logs, payouts, and digests while keeping rigs"
+              >
+                WIPE LOGS
+              </button>
+            )}
 
             <button
               type="button"

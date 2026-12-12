@@ -2598,6 +2598,66 @@ fn default_energy_matrix(focus_areas: &[String]) -> HashMap<String, i64> {
 }
 
 #[tauri::command]
+fn reset_workspace_data(keep_rigs: bool) -> Result<Dashboard, String> {
+    with_conn(|conn| {
+        db::with_immediate_tx(conn, |tx| {
+            tx.execute_batch(
+                "DELETE FROM notes;
+                 DELETE FROM work_sessions;
+                 DELETE FROM payouts;
+                 DELETE FROM pipeline_logs;
+                 DELETE FROM todos;
+                 UPDATE operator_state
+                    SET xp = 0,
+                        visit_days = '[]',
+                        debrief_reason = '',
+                        debrief_result = NULL,
+                        localstorage_migrated = 1,
+                        updated_at = datetime('now')
+                  WHERE id = 1;",
+            )?;
+            // Rebuild the FTS index after bulk note deletion.
+            tx.execute_batch("INSERT INTO notes_fts(notes_fts) VALUES('rebuild');")?;
+
+            if keep_rigs {
+                tx.execute_batch(
+                    "UPDATE platforms
+                        SET status = 'pending',
+                            last_checked_at = NULL,
+                            next_action = NULL,
+                            blocker = NULL;",
+                )?;
+            } else {
+                tx.execute_batch(
+                    "DELETE FROM platforms;
+                     DELETE FROM workspace_sites;
+                     UPDATE workspace_profile
+                        SET focus_areas = '[]',
+                            onboarded_at = NULL,
+                            currency = 'USD',
+                            weekly_target_hours = 22.0,
+                            energy_matrix = '{}',
+                            updated_at = datetime('now')
+                      WHERE id = 1;
+                     UPDATE user_preferences
+                        SET preferred_categories = '[]',
+                            preferred_platforms = '[]',
+                            updated_at = datetime('now')
+                      WHERE id = 1;",
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+
+        // Checkpoint WAL so the cleared state is durable and visible.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()));
+
+        load_dashboard(conn)
+    })
+}
+
+#[tauri::command]
 fn reset_workspace(confirm_phrase: String) -> Result<ResetWorkspaceReport, String> {
     if confirm_phrase.trim() != "RESET VANTAGE" {
         return Err("Type RESET VANTAGE to confirm workspace reset.".into());
@@ -3228,6 +3288,7 @@ pub fn run() {
             begin_workspace_setup,
             complete_onboarding,
             reset_workspace,
+            reset_workspace_data,
             validate_database,
             create_backup,
             list_backups,

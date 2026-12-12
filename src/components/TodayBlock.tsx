@@ -124,7 +124,7 @@ export default function TodayBlock({ schedule, todayIdx, week, onStartBlock, onU
               ) : null}
               <span className="text-slate-500">
                 {today.suggestedPlatforms.length > 0
-                  ? today.suggestedPlatforms.join(" · ")
+                  ? today.suggestedPlatforms.join(' · ')
                   : "No platform lock — free recon"}
               </span>
             </div>
@@ -146,7 +146,7 @@ export default function TodayBlock({ schedule, todayIdx, week, onStartBlock, onU
             onClick={() => setExpanded((value) => !value)}
             className="cursor-pointer border border-white/15 bg-cyber-elevated px-3.5 py-2 font-display text-xs font-semibold uppercase tracking-wider text-slate-200 transition hover:border-cyan-400/40 hover:bg-slate-800"
           >
-            {expanded ? "COLLAPSE 7D MATRIX ▴" : "EXPAND 7D MATRIX ▾"}
+            {expanded ? "COLLAPSE 7D MATRIX ▾" : "EXPAND 7D MATRIX ▸"}
           </button>
         </div>
       </div>

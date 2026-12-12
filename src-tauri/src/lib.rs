@@ -421,6 +421,28 @@ fn load_week(conn: &Connection, schedule: &[ScheduleDay]) -> rusqlite::Result<Ve
             actual_by_platform.push(row?);
         }
     }
+    // When workspace is configured, count only sessions for picked (non-distraction) sites.
+    let selected: Option<Vec<String>> = conn
+        .query_row(
+            "SELECT onboarded_at FROM workspace_profile WHERE id = 1 AND onboarded_at IS NOT NULL",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|_| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM workspace_sites WHERE role != 'distraction' ORDER BY rowid",
+                )
+                .ok()?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+            Some(rows.filter_map(|r| r.ok()).collect::<Vec<_>>())
+        });
+    if let Some(ids) = selected {
+        actual_by_platform
+            .retain(|(platform, _)| platform.is_empty() || ids.iter().any(|id| id == platform));
+    }
 
     let map = category_map(schedule);
     let total_block: i64 = schedule.iter().map(|day| day.block_mins).sum();
@@ -439,6 +461,32 @@ fn load_week(conn: &Connection, schedule: &[ScheduleDay]) -> rusqlite::Result<Ve
         });
     }
     Ok(buckets)
+}
+
+fn workspace_selected_site_ids(
+    conn: &Connection,
+    board_only: bool,
+) -> rusqlite::Result<Option<Vec<String>>> {
+    let onboarded = conn
+        .query_row(
+            "SELECT onboarded_at FROM workspace_profile WHERE id = 1 AND onboarded_at IS NOT NULL",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .is_some();
+    if !onboarded {
+        return Ok(None);
+    }
+    let sql = if board_only {
+        "SELECT id FROM workspace_sites WHERE board = 1 AND role != 'distraction' ORDER BY rowid"
+    } else {
+        "SELECT id FROM workspace_sites WHERE role != 'distraction' ORDER BY rowid"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(Some(rows.filter_map(|r| r.ok()).collect()))
 }
 
 fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
@@ -480,6 +528,12 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
         for platform in &mut platforms {
             platform.blocker = map.get(&platform.platform_id).cloned().flatten();
         }
+    }
+
+    // When a workspace is configured, show only the rigs the user picked.
+    let selected_board = workspace_selected_site_ids(conn, true)?;
+    if let Some(ids) = &selected_board {
+        platforms.retain(|p| ids.iter().any(|id| id == &p.platform_id));
     }
 
     let mut targets: Vec<(String, i64)> = Vec::new();
@@ -547,6 +601,14 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
             notes.push(row?);
         }
     }
+    // When a workspace is configured, hide notes tied to platforms the user did not pick.
+    let selected_sites = workspace_selected_site_ids(conn, false)?;
+    if let Some(ids) = &selected_sites {
+        notes.retain(|n| match n.platform_id.as_deref() {
+            None | Some("") => true,
+            Some(pid) => ids.iter().any(|id| id == pid),
+        });
+    }
 
     let digest = conn
         .query_row(
@@ -557,6 +619,19 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
             map_note,
         )
         .optional()?;
+    // Apply the same workspace filter to the digest.
+    let digest = if let Some(ids) = &selected_sites {
+        match digest {
+            Some(note) => match note.platform_id.as_deref() {
+                None | Some("") => Some(note),
+                Some(pid) if ids.iter().any(|id| id == pid) => Some(note),
+                _ => None,
+            },
+            None => None,
+        }
+    } else {
+        digest
+    };
 
     Ok(Dashboard {
         today,
@@ -917,31 +992,41 @@ fn list_notes(
         .filter(|value| !value.is_empty());
 
     with_conn(|conn| {
-        if let Some(term) = search {
+        let mut out = if let Some(term) = search {
             let fts = fts_query(&term);
             if !fts.is_empty() {
-                if let Ok(rows) = search_fts(conn, &fts, &kind, limit) {
-                    return Ok(rows);
+                match search_fts(conn, &fts, &kind, limit) {
+                    Ok(rows) => rows,
+                    Err(_) => search_like(conn, &term, &kind, limit)?,
                 }
+            } else {
+                search_like(conn, &term, &kind, limit)?
             }
-            return search_like(conn, &term, &kind, limit);
-        }
+        } else {
+            let mut args: Vec<SqlValue> = Vec::new();
+            let mut sql = format!("SELECT {NOTE_COLS} FROM notes n WHERE 1 = 1");
+            if let Some(kind) = &kind {
+                args.push(SqlValue::Text(kind.clone()));
+                sql.push_str(&format!(" AND n.note_type = ?{}", args.len()));
+            }
+            sql.push_str(" ORDER BY n.id DESC");
+            args.push(SqlValue::Integer(limit));
+            sql.push_str(&format!(" LIMIT ?{}", args.len()));
 
-        let mut args: Vec<SqlValue> = Vec::new();
-        let mut sql = format!("SELECT {NOTE_COLS} FROM notes n WHERE 1 = 1");
-        if let Some(kind) = &kind {
-            args.push(SqlValue::Text(kind.clone()));
-            sql.push_str(&format!(" AND n.note_type = ?{}", args.len()));
-        }
-        sql.push_str(" ORDER BY n.id DESC");
-        args.push(SqlValue::Integer(limit));
-        sql.push_str(&format!(" LIMIT ?{}", args.len()));
-
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), map_note)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), map_note)?;
+            let mut rows_out = Vec::new();
+            for row in rows {
+                rows_out.push(row?);
+            }
+            rows_out
+        };
+        // When a workspace is configured, hide notes tied to platforms the user did not pick.
+        if let Some(ids) = workspace_selected_site_ids(conn, false)? {
+            out.retain(|n| match n.platform_id.as_deref() {
+                None | Some("") => true,
+                Some(pid) => ids.iter().any(|id| id == pid),
+            });
         }
         Ok(out)
     })
@@ -2366,6 +2451,13 @@ fn save_workspace(
                     site.target_rate
                 ],
             )?;
+            // Register board rigs as platforms so the board/earnings show only what the user picked.
+            if site.board && site.role != "distraction" {
+                tx.execute(
+                    "INSERT OR IGNORE INTO platforms (id, status) VALUES (?1, 'pending')",
+                    params![site.id],
+                )?;
+            }
         }
         query_workspace(tx)
     })

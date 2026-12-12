@@ -234,7 +234,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
                       <div className="flex items-center justify-between">
                         <span className="font-semibold text-slate-100">{cat.label}</span>
                         <span className={`font-mono text-[11px] ${on ? "text-cyan-300" : "text-slate-600"}`}>
-                          {on ? "Γ£ô" : "+"}
+                          {on ? "✓" : "+"}
                         </span>
                       </div>
                       <p className="mt-0.5 text-[11.5px] text-slate-400">{cat.hint}</p>
@@ -253,7 +253,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
                     Select your websites
                   </h2>
                   <p className="mt-1 text-[12px] text-slate-400">
-                    <span className="text-amber-300">Γÿà</span> = widely used.{" "}
+                    <span className="text-amber-300">*</span> = widely used.{" "}
                     <span className="text-cyan-300">Board</span> sites get a card on the Platform Board.
                   </p>
                 </div>
@@ -356,9 +356,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
                           aria-label={`Remove ${site.name}`}
                           className="text-slate-500 hover:text-rose-300"
                           onClick={() => removeCustom(site.id)}
-                        >
-                          ×
-                        </button>
+                        >×</button>
                       </span>
                     ))}
                   </div>
@@ -517,14 +515,14 @@ function SiteTile({ site, on, onClick }: { site: CatalogSite; on: boolean; onCli
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
           <span className="truncate text-[12.5px] text-slate-100">{site.name}</span>
-          {site.popular && <span className="text-[10px] text-amber-300">Γÿà</span>}
+          {site.popular && <span className="text-[10px] text-amber-300">*</span>}
         </div>
         <div className="flex gap-1.5 font-mono text-[10px] uppercase">
           <span className="text-slate-500">{site.role}</span>
           {site.board && <span className="text-cyan-300/80">board</span>}
         </div>
       </div>
-      <span className={`font-mono text-[12px] ${on ? "text-cyan-300" : "text-slate-600"}`}>{on ? "Γ£ô" : "+"}</span>
+      <span className={`font-mono text-[12px] ${on ? "text-cyan-300" : "text-slate-600"}`}>{on ? "✓" : "+"}</span>
     </button>
   );
 }

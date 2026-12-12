@@ -1599,13 +1599,14 @@ struct LocalStorageMigrationPayload {
 
 impl LocalStorageMigrationPayload {
     /// True when the webview actually found 0.1.0 data to import. An empty
-    /// payload must not mark the migration done: the first 0.2.0 start can run
-    /// before the old WebView2 profile is copied, and a done flag set then
-    /// would drop the user's todos, XP and debrief forever. Currency and sound
-    /// are weak signals, so they do not count as data.
+    /// payload must not mark the migration done: the rename after a failed
+    /// webview profile copy leaves a fresh profile, and a done flag set then
+    /// would drop the user's todos, XP and debrief forever. XP counts only
+    /// above zero, because the app writes `vantage.cockpit.xp = 0` on start.
+    /// Currency and sound are weak signals, so they do not count as data.
     fn has_legacy_data(&self) -> bool {
         !self.todos.is_empty()
-            || self.xp.is_some()
+            || self.xp.is_some_and(|xp| xp > 0)
             || !self.visit_days.is_empty()
             || self
                 .debrief_reason
@@ -1949,8 +1950,6 @@ fn apply_local_storage_migration(
                 .and_then(|v| serde_json::to_string(v).ok())
         };
 
-        // Leave the flag at 0 for an empty payload so a later start can retry
-        // once the copied 0.1.0 profile is in place.
         tx.execute(
             "UPDATE operator_state
              SET xp = ?1,
@@ -3630,6 +3629,22 @@ mod tests {
             !empty.operator.localstorage_migrated,
             "an empty payload must retry on the next start"
         );
+
+        // The app writes xp = 0 on start, so a lone zero is not legacy data.
+        let zero = apply_local_storage_migration(
+            &conn,
+            LocalStorageMigrationPayload {
+                todos: Vec::new(),
+                xp: Some(0),
+                visit_days: Vec::new(),
+                currency: None,
+                sound_enabled: None,
+                debrief_reason: None,
+                debrief_result: None,
+            },
+        )
+        .expect("zero xp migration");
+        assert!(!zero.operator.localstorage_migrated);
 
         let retried = apply_local_storage_migration(
             &conn,

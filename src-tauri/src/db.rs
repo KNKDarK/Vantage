@@ -1288,6 +1288,45 @@ mod tests {
     }
 
     #[test]
+    fn database_that_applied_old_0005_gets_the_workspace_tables_back() {
+        // A development build applied 0005 before it created the workspace
+        // tables. 0.2.0 then failed on `ALTER TABLE workspace_profile`.
+        let dir = unique_temp_dir("workspace-repair");
+        let path = dir.join(DB_FILE);
+        {
+            let conn = open(&path).unwrap();
+            conn.execute_batch(HISTORY_DDL).unwrap();
+            for (index, migration) in MIGRATIONS.iter().take(6).enumerate() {
+                let sql = if index == 4 {
+                    MIGRATIONS[4]
+                        .sql
+                        .split("-- First-run")
+                        .next()
+                        .expect("onboarding statements")
+                } else {
+                    migration.sql
+                };
+                conn.execute_batch(sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at)
+                     VALUES (?1, ?2, datetime('now'))",
+                    params![migration.version, migration.name],
+                )
+                .unwrap();
+            }
+            assert!(!user_tables(&conn).unwrap().contains("workspace_profile"));
+        }
+
+        let report = initialize(&path).expect("0.2.0 must repair the missing tables");
+        assert_eq!(report.schema_version, latest_version());
+        let conn = open(&path).unwrap();
+        assert!(has_column(&conn, "workspace_profile", "currency").unwrap());
+        assert!(has_column(&conn, "workspace_profile", "energy_matrix").unwrap());
+        assert!(has_column(&conn, "workspace_sites", "target_rate").unwrap());
+        assert!(has_column(&conn, "user_preferences", "operator_pin_verifier").unwrap());
+    }
+
+    #[test]
     fn existing_destination_and_legacy_source_report_a_conflict() {
         let old_dir = unique_temp_dir("conflict-src");
         let new_dir = unique_temp_dir("conflict-dest");

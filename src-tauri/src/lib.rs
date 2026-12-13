@@ -132,7 +132,7 @@ impl Default for AppConfig {
             llama_health_url: "http://127.0.0.1:8080/health".into(),
             llama_server_bin: String::new(),
             model_path: String::new(),
-            // GPU layers are chosen at start: see `gpu_offload_layers`.
+            // GPU layers are chosen at start: see `gpu_plan`.
             llama_extra_args: vec!["--ctx-size".into(), "4096".into()],
             git_repos: Vec::new(),
         }
@@ -1471,25 +1471,58 @@ fn parse_gpu_list(text: &str) -> Option<GpuInfo> {
         .max_by_key(|gpu| gpu.memory_mb)
 }
 
-/// GPU layers to add for this start, or None to let the user's arguments stand.
-/// Needs at least 2 GB of video memory, and enough room for the model file.
-fn gpu_offload_layers(extra_args: &[String], gpu: Option<&GpuInfo>, model_mb: i64) -> Option<u32> {
-    let user_set_layers = extra_args
-        .iter()
-        .any(|arg| arg == "-ngl" || arg == "--n-gpu-layers" || arg.starts_with("--n-gpu-layers="));
-    if user_set_layers {
-        return None;
+/// Reads a layer count the user set in `llama_extra_args`, if there is one.
+fn user_gpu_layers(extra_args: &[String]) -> Option<u32> {
+    let mut args = extra_args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "-ngl" | "--n-gpu-layers" => args.next().map(String::as_str),
+            _ => arg
+                .strip_prefix("--n-gpu-layers=")
+                .or_else(|| arg.strip_prefix("-ngl=")),
+        };
+        if let Some(layers) = value.and_then(|v| v.trim().parse().ok()) {
+            return Some(layers);
+        }
     }
-    let gpu = gpu?;
+    None
+}
+
+/// GPU layers to add for this start (None to let the user's arguments stand),
+/// plus a short note that says why the model runs on the GPU or the CPU.
+/// Needs at least 2 GB of video memory, and enough room for the model file.
+fn gpu_plan(
+    extra_args: &[String],
+    gpu: Option<&GpuInfo>,
+    model_mb: i64,
+) -> (Option<u32>, &'static str) {
+    if user_gpu_layers(extra_args).is_some() {
+        return (
+            None,
+            "Your llama_extra_args sets --n-gpu-layers, so Vantage uses your value.",
+        );
+    }
+    let Some(gpu) = gpu else {
+        return (None, "No GPU was detected, so the AI runs on the CPU.");
+    };
     if gpu.memory_mb < GPU_MIN_MB {
-        return None;
+        return (
+            None,
+            "The GPU has less than 2 GB of video memory, so the AI runs on the CPU.",
+        );
     }
     // Keep a fifth of the video memory for the screen and the context.
     let room_mb = gpu.memory_mb * 4 / 5;
     if model_mb > 0 && model_mb > room_mb {
-        return None;
+        return (
+            None,
+            "The model is larger than 80% of the video memory, so the AI runs on the CPU.",
+        );
     }
-    Some(99)
+    (
+        Some(99),
+        "The model fits in the video memory, so Vantage sends all layers to the GPU.",
+    )
 }
 
 // Starts llama-server on demand when config.json points at a local binary.
@@ -1525,8 +1558,9 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
     let model_mb = fs::metadata(model)
         .map(|meta| (meta.len() / (1024 * 1024)) as i64)
         .unwrap_or(0);
+    let (layers, cpu_note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
     let mut args = cfg.llama_extra_args.clone();
-    if let Some(layers) = gpu_offload_layers(&cfg.llama_extra_args, gpu.as_ref(), model_mb) {
+    if let Some(layers) = layers {
         args.push("--n-gpu-layers".into());
         args.push(layers.to_string());
     }
@@ -1555,15 +1589,11 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
         std::thread::sleep(Duration::from_secs(1));
     }
     if !llama_healthy(&cfg.llama_health_url) {
-        let gpu_note = match &gpu {
-            Some(found) if found.memory_mb >= GPU_MIN_MB => {
+        let gpu_note = match (&gpu, layers) {
+            (Some(found), Some(_)) => {
                 format!("GPU in use: {} ({} MB). ", found.name, found.memory_mb)
             }
-            Some(found) => format!(
-                "The GPU ({}, {} MB) has less than the recommended 2 GB of video memory, so the model runs on the CPU. ",
-                found.name, found.memory_mb
-            ),
-            None => "No GPU was detected, so the model runs on the CPU. A GPU with 2 GB or more of video memory is recommended. ".to_string(),
+            _ => format!("{cpu_note} "),
         };
         return Err(format!(
             "{gpu_note}llama-server did not become healthy within 45s. Check \"model_path\" and \
@@ -1861,6 +1891,48 @@ struct StartupStatus {
     schema_version: i64,
     legacy_status: String,
     legacy_message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GpuStatus {
+    name: Option<String>,
+    memory_mb: Option<i64>,
+    layers: Option<u32>,
+    on_gpu: bool,
+    note: String,
+}
+
+// Shows the chosen card, its video memory, and the layer count Vantage will
+// pass to llama-server. Runs the GPU probe off the UI thread.
+#[tauri::command]
+async fn gpu_status() -> GpuStatus {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config();
+        let gpu = detect_gpu();
+        let model_mb = fs::metadata(cfg.model_path.trim())
+            .map(|meta| (meta.len() / (1024 * 1024)) as i64)
+            .unwrap_or(0);
+        let (auto, note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
+        let user_layers = user_gpu_layers(&cfg.llama_extra_args);
+        let layers = user_layers.or(auto);
+        GpuStatus {
+            name: gpu.as_ref().map(|g| g.name.clone()),
+            memory_mb: gpu.as_ref().map(|g| g.memory_mb),
+            // A user setting of 0 keeps every layer on the CPU.
+            on_gpu: layers.is_some_and(|n| n > 0),
+            layers,
+            note: note.to_string(),
+        }
+    })
+    .await
+    .unwrap_or(GpuStatus {
+        name: None,
+        memory_mb: None,
+        layers: None,
+        on_gpu: false,
+        note: "Could not read the GPU.".into(),
+    })
 }
 
 // Reports where Vantage stores its data and how the one-time import of the
@@ -3531,6 +3603,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             startup_status,
+            gpu_status,
             get_dashboard,
             bump_pipeline,
             log_work,
@@ -3767,7 +3840,7 @@ mod tests {
         println!("model MB: {model_mb}");
         println!(
             "layers to add: {:?}",
-            gpu_offload_layers(&cfg.llama_extra_args, gpu.as_ref(), model_mb)
+            gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb).0
         );
     }
 
@@ -3783,7 +3856,7 @@ mod tests {
         assert_eq!(parse_gpu_list(""), None);
         assert_eq!(parse_gpu_list("0;0;No memory"), None);
         assert_eq!(
-            gpu_offload_layers(&[], parse_gpu_list(big).as_ref(), 2_376),
+            gpu_plan(&[], parse_gpu_list(big).as_ref(), 2_376).0,
             Some(99),
             "a card above the 4 GB cap still gets the layers"
         );
@@ -3797,7 +3870,7 @@ mod tests {
         let gpu = parse_gpu_list(no_registry).expect("AdapterRAM is used");
         assert_eq!(gpu.name, "Older Card");
         assert_eq!(gpu.memory_mb, 4_080);
-        assert_eq!(gpu_offload_layers(&[], Some(&gpu), 2_376), Some(99));
+        assert_eq!(gpu_plan(&[], Some(&gpu), 2_376).0, Some(99));
 
         // The registry size wins when it is the larger one.
         let both = "8589934592;4278190080;Big Card";
@@ -3805,7 +3878,19 @@ mod tests {
 
         // A small AdapterRAM value alone stays below the 2 GB rule.
         let small = parse_gpu_list("0;1073741824;Small Card").expect("listed");
-        assert_eq!(gpu_offload_layers(&[], Some(&small), 100), None);
+        assert_eq!(gpu_plan(&[], Some(&small), 100).0, None);
+    }
+
+    #[test]
+    fn reads_layers_from_user_arguments() {
+        let pair = vec!["--n-gpu-layers".to_string(), "12".to_string()];
+        assert_eq!(user_gpu_layers(&pair), Some(12));
+        assert_eq!(user_gpu_layers(&["-ngl=7".to_string()]), Some(7));
+        assert_eq!(user_gpu_layers(&["--n-gpu-layers=0".to_string()]), Some(0));
+        assert_eq!(
+            user_gpu_layers(&["--ctx-size".to_string(), "4096".to_string()]),
+            None
+        );
     }
 
     #[test]
@@ -3816,13 +3901,20 @@ mod tests {
         };
         let user_choice = vec!["--n-gpu-layers".to_string(), "12".to_string()];
         assert_eq!(
-            gpu_offload_layers(&user_choice, Some(&card), 2_400),
+            gpu_plan(&user_choice, Some(&card), 2_400).0,
             None,
             "the config value wins"
         );
-        assert_eq!(gpu_offload_layers(&[], Some(&card), 2_400), Some(99));
+        for form in ["-ngl=12", "-ngl=0"] {
+            assert_eq!(
+                gpu_plan(&[form.to_string()], Some(&card), 2_400).0,
+                None,
+                "{form} is read the same way as the other forms"
+            );
+        }
+        assert_eq!(gpu_plan(&[], Some(&card), 2_400).0, Some(99));
         assert_eq!(
-            gpu_offload_layers(&[], Some(&card), 5_000),
+            gpu_plan(&[], Some(&card), 5_000).0,
             None,
             "the model is too big for the card"
         );
@@ -3831,11 +3923,11 @@ mod tests {
             memory_mb: 1_024,
         };
         assert_eq!(
-            gpu_offload_layers(&[], Some(&small), 500),
+            gpu_plan(&[], Some(&small), 500).0,
             None,
             "under 2 GB stays on the CPU"
         );
-        assert_eq!(gpu_offload_layers(&[], None, 500), None);
+        assert_eq!(gpu_plan(&[], None, 500).0, None);
     }
 
     #[test]

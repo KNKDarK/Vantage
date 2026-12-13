@@ -7,6 +7,7 @@ import type {
   Dashboard,
   DebriefResult,
   ExportReport,
+  GpuStatus,
   LocalStorageMigrationPayload,
   Note,
   OperatorState,
@@ -26,6 +27,8 @@ import type {
 
 export const api = {
   startupStatus: () => invoke<StartupStatus>("startup_status"),
+
+  gpuStatus: () => invoke<GpuStatus>("gpu_status"),
 
   getDashboard: () => invoke<Dashboard>("get_dashboard"),
 

@@ -77,6 +77,14 @@ export type StartupStatus = {
   legacyMessage: string | null;
 };
 
+export type GpuStatus = {
+  name: string | null;
+  memoryMb: number | null;
+  layers: number | null;
+  onGpu: boolean;
+  note: string;
+};
+
 export type ReviewOutcome = {
   digest: Note;
   startedServer: boolean;

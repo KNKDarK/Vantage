@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { isValidTimezone } from "../lib/format";
-import type { BackupEntry, UserPreferences, ValidationReport } from "../lib/types";
+import type { BackupEntry, GpuStatus, UserPreferences, ValidationReport } from "../lib/types";
 import type { Currency } from "../lib/cockpit";
 
 type Props = {
@@ -38,6 +38,8 @@ export default function DataVaultModal({
   const [validation, setValidation] = useState<ValidationReport | null>(null);
   const [lastArtifact, setLastArtifact] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [gpu, setGpu] = useState<GpuStatus | null>(null);
+  const [gpuError, setGpuError] = useState(false);
 
   useEffect(() => {
     setCurrency(preferences.currency);
@@ -53,10 +55,22 @@ export default function DataVaultModal({
   }, []);
 
   useEffect(() => {
-    if (open) {
-      setConfirmRestorePath(null);
-      void refreshBackups();
-    }
+    if (!open) return;
+    setConfirmRestorePath(null);
+    void refreshBackups();
+    let active = true;
+    setGpuError(false);
+    api
+      .gpuStatus()
+      .then((status) => {
+        if (active) setGpu(status);
+      })
+      .catch(() => {
+        if (active) setGpuError(true);
+      });
+    return () => {
+      active = false;
+    };
   }, [open, refreshBackups]);
 
   if (!open) return null;
@@ -181,6 +195,42 @@ export default function DataVaultModal({
         </div>
 
         <div className="space-y-5">
+          {/* Local AI hardware */}
+          <section className="border border-white/10 bg-black/50 p-3.5">
+            <h3 className="mb-2.5 font-mono text-xs font-bold uppercase tracking-wider text-cyan-300">
+              LOCAL AI HARDWARE
+            </h3>
+            {gpu ? (
+              <>
+                <div className="grid gap-2 font-mono text-[11px] sm:grid-cols-3">
+                  <div>
+                    <span className="block text-slate-500">GPU</span>
+                    <span className="break-all text-slate-200">{gpu.name ?? "None detected"}</span>
+                  </div>
+                  <div>
+                    <span className="block text-slate-500">VIDEO MEMORY</span>
+                    <span className="num text-slate-200">
+                      {gpu.memoryMb != null ? `${gpu.memoryMb} MB` : "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-slate-500">GPU LAYERS</span>
+                    <span className={`num ${gpu.onGpu ? "text-emerald-300" : "text-amber-300"}`}>
+                      {gpu.layers ? gpu.layers : "0 (CPU)"}
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-2 border border-white/10 bg-black/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
+                  {gpu.note}
+                </p>
+              </>
+            ) : (
+              <p className="font-mono text-[11px] text-slate-400">
+                {gpuError ? "Could not read the GPU." : "READING GPU…"}
+              </p>
+            )}
+          </section>
+
           {/* Preferences */}
           <section className="border border-white/10 bg-black/50 p-3.5">
             <h3 className="mb-2.5 font-mono text-xs font-bold uppercase tracking-wider text-cyan-300">

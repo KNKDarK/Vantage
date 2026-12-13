@@ -22,6 +22,9 @@ const CATEGORY_LABEL: Record<string, string> = {
   job_applying: "Job Applying",
   bug_bounty: "Bug Bounty",
   review: "Review",
+  learning: "Learning",
+  dev: "Dev & Tools",
+  general: "General",
 };
 
 export function categoryLabel(category: string | undefined): string {

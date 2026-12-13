@@ -566,6 +566,7 @@ export default function App() {
             });
             setPrefs(state.preferences);
             setWorkspace(await api.getWorkspace());
+            absorb(await api.getDashboard());
             const savedGate = await api.saveOperatorGate({ displayName: operatorName, pinSalt: gate?.pinSalt ?? null, pinVerifier: gate?.pinVerifier ?? null });
             setGate(savedGate);
             setCurrency(state.preferences.currency);

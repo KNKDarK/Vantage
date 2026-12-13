@@ -215,7 +215,7 @@ export default function DataVaultModal({
                   </div>
                   <div>
                     <span className="block text-slate-500">GPU LAYERS</span>
-                    <span className={`num ${gpu.onGpu ? "text-emerald-300" : "text-amber-300"}`}>
+                    <span className={`num ${gpu.layers ? "text-emerald-300" : "text-amber-300"}`}>
                       {gpu.layers ? gpu.layers : "0 (CPU)"}
                     </span>
                   </div>

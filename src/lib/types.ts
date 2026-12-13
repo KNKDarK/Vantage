@@ -81,7 +81,6 @@ export type GpuStatus = {
   name: string | null;
   memoryMb: number | null;
   layers: number | null;
-  onGpu: boolean;
   note: string;
 };
 

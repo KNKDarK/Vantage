@@ -1495,31 +1495,40 @@ fn gpu_plan(
     extra_args: &[String],
     gpu: Option<&GpuInfo>,
     model_mb: i64,
-) -> (Option<u32>, &'static str) {
-    if user_gpu_layers(extra_args).is_some() {
+) -> (Option<u32>, Option<u32>, &'static str) {
+    // (layers to add, layers that will run, note)
+    if let Some(user) = user_gpu_layers(extra_args) {
         return (
             None,
+            Some(user),
             "Your llama_extra_args sets --n-gpu-layers, so Vantage uses your value.",
         );
     }
     let Some(gpu) = gpu else {
-        return (None, "No GPU was detected, so the AI runs on the CPU.");
+        return (
+            None,
+            None,
+            "No GPU was detected, so the AI runs on the CPU.",
+        );
     };
     if gpu.memory_mb < GPU_MIN_MB {
         return (
+            None,
             None,
             "The GPU has less than 2 GB of video memory, so the AI runs on the CPU.",
         );
     }
     // Keep a fifth of the video memory for the screen and the context.
     let room_mb = gpu.memory_mb * 4 / 5;
-    if model_mb > 0 && model_mb > room_mb {
+    if model_mb > room_mb {
         return (
+            None,
             None,
             "The model is larger than 80% of the video memory, so the AI runs on the CPU.",
         );
     }
     (
+        Some(99),
         Some(99),
         "The model fits in the video memory, so Vantage sends all layers to the GPU.",
     )
@@ -1558,7 +1567,7 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
     let model_mb = fs::metadata(model)
         .map(|meta| (meta.len() / (1024 * 1024)) as i64)
         .unwrap_or(0);
-    let (layers, cpu_note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
+    let (layers, _running, cpu_note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
     let mut args = cfg.llama_extra_args.clone();
     if let Some(layers) = layers {
         args.push("--n-gpu-layers".into());
@@ -1899,40 +1908,29 @@ struct GpuStatus {
     name: Option<String>,
     memory_mb: Option<i64>,
     layers: Option<u32>,
-    on_gpu: bool,
     note: String,
 }
 
 // Shows the chosen card, its video memory, and the layer count Vantage will
 // pass to llama-server. Runs the GPU probe off the UI thread.
 #[tauri::command]
-async fn gpu_status() -> GpuStatus {
+async fn gpu_status() -> Result<GpuStatus, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = load_config();
         let gpu = detect_gpu();
         let model_mb = fs::metadata(cfg.model_path.trim())
             .map(|meta| (meta.len() / (1024 * 1024)) as i64)
             .unwrap_or(0);
-        let (auto, note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
-        let user_layers = user_gpu_layers(&cfg.llama_extra_args);
-        let layers = user_layers.or(auto);
-        GpuStatus {
+        let (_add, layers, note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
+        Ok(GpuStatus {
             name: gpu.as_ref().map(|g| g.name.clone()),
             memory_mb: gpu.as_ref().map(|g| g.memory_mb),
-            // A user setting of 0 keeps every layer on the CPU.
-            on_gpu: layers.is_some_and(|n| n > 0),
             layers,
             note: note.to_string(),
-        }
+        })
     })
     .await
-    .unwrap_or(GpuStatus {
-        name: None,
-        memory_mb: None,
-        layers: None,
-        on_gpu: false,
-        note: "Could not read the GPU.".into(),
-    })
+    .map_err(|_| "Could not read the GPU.".to_string())?
 }
 
 // Reports where Vantage stores its data and how the one-time import of the

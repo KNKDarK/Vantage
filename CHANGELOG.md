@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Vantage detects the GPU when it starts the local AI. It reads the real video memory size from the display driver, because the Windows summary value stops at about 4 GB and hides a bigger card. With 2 GB or more of video memory, and a model that fits, it adds `--n-gpu-layers 99` so the model runs on the GPU. On this PC that changed the reply speed from 8.4 to 31.6 tokens per second. A smaller or missing GPU stays on the CPU, and the AI error text now says which case applies. A `--n-gpu-layers` value in `llama_extra_args` still wins.
+
 ### Changed
 - Faster reads on a long history. Migration 0008 adds indexes for sessions, payouts, notes, pipeline dates and site roles. On 200,000 sessions the platform totals view drops from 3.2 s to about 65 ms, and the week meter from 247 ms to 12 ms. No feature is removed.
 - The evening review reads one day of sessions with a date range instead of a text match, so it uses the new date index.

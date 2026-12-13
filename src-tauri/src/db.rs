@@ -60,6 +60,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0007_operator_gate_and_workspace_matrix",
         sql: include_str!("../../migrations/0007_operator_gate_and_workspace_matrix.sql"),
     },
+    Migration {
+        version: 8,
+        name: "0008_query_indexes",
+        sql: include_str!("../../migrations/0008_query_indexes.sql"),
+    },
 ];
 
 /// Tables that identify a database as the legacy personal Vantage schema.
@@ -1062,6 +1067,35 @@ mod tests {
             embedded, on_disk,
             "Rust must embed the shared migrations verbatim"
         );
+    }
+
+    #[test]
+    fn query_indexes_exist_after_migration_eight() {
+        let dir = unique_temp_dir("indexes");
+        let path = dir.join(DB_FILE);
+        initialize(&path).expect("init");
+        let conn = open(&path).unwrap();
+
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        for expected in [
+            "idx_work_sessions_cover",
+            "idx_work_sessions_started",
+            "idx_payouts_platform",
+            "idx_notes_type",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "missing {expected}: {names:?}"
+            );
+        }
+        assert_eq!(schema_version(&conn).unwrap(), 8);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM work_sessions"), 0);
     }
 
     #[test]

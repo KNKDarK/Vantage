@@ -25,6 +25,7 @@ Both Rust (`db::open`) and Python (`me.get_db`) open SQLite with:
 `migrations/*.sql` is the single source of truth:
 - `0001_baseline.sql`: Core tables (`platforms`, `work_sessions`, `payouts`, `pipeline_logs`, `daily_targets`, `notes`), `notes_fts` (FTS5 virtual table + insert/delete/update triggers), and default platform/target rows.
 - `0002_platform_blocker.sql`: Adds `platforms.blocker`.
+- `0008_query_indexes.sql`: Adds indexes for session dates, platform lookups, payout dates, pipeline dates, note type and date, and workspace site role. Read-side only; no data changes.
 - `0003_platform_rates_and_schedule.sql`: Creates `platform_rates` view, `weekly_schedule` table (Mon–Sun defaults), `app_meta` table, and `freelance`/`bugbounty` platform rows.
 - `0004_todos_rewards_and_preferences.sql`: Creates `todos`, `operator_state` (XP, `visit_days`, debrief state, `localstorage_migrated`), and `user_preferences` (`currency`, `timezone`, `sound_enabled`).
 

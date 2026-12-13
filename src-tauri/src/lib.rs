@@ -16,14 +16,7 @@ const DEFAULT_TARGETS: [(&str, i64); 3] = [("applications", 15), ("proposals", 5
 const NOTE_COLS: &str =
     "n.id, n.note_type, n.source, n.platform_id, n.session_id, n.title, n.body_md, n.created_at";
 
-// Week buckets used by the time-share meter (percent of the weekly block total).
-const WEEK_BUCKETS: [(&str, i64); 5] = [
-    ("freelancing", 30),
-    ("ai_training", 30),
-    ("job_applying", 20),
-    ("bug_bounty", 15),
-    ("review", 5),
-];
+const SCHEDULE_TRACKS_KEY: &str = "schedule_tracks";
 
 // ---------------------------------------------------------------------------
 // Payloads
@@ -370,6 +363,165 @@ fn load_schedule(conn: &Connection) -> rusqlite::Result<Vec<ScheduleDay>> {
     rows.collect()
 }
 
+/// Maps a workspace focus track to its timetable category.
+fn schedule_category(track: &str) -> Option<&'static str> {
+    match track {
+        "ai-training" => Some("ai_training"),
+        "freelancing" => Some("freelancing"),
+        "jobs" => Some("job_applying"),
+        "bug-bounty" => Some("bug_bounty"),
+        "learning" => Some("learning"),
+        "dev" => Some("dev"),
+        "general" => Some("general"),
+        _ => None,
+    }
+}
+
+fn schedule_plan_text(category: &str) -> &'static str {
+    match category {
+        "ai_training" => "AI training: platform assessments and task batches.",
+        "freelancing" => "Freelancing: proposals, client messages, and delivery.",
+        "job_applying" => "Job ops: tailored applications and follow-ups.",
+        "bug_bounty" => "Bug bounty: programs, labs, and report practice.",
+        "learning" => "Learning: courses and practice from your study list.",
+        "dev" => "Dev and AI tools: build, read docs, and test ideas.",
+        _ => "Open work: your most used sites.",
+    }
+}
+
+/// Replaces the timetable with one built from the tracks chosen in workspace
+/// setup. Days follow the weekly energy shares; a 0% track gets no day.
+fn rebuild_schedule(
+    conn: &Connection,
+    focus_areas: &[String],
+    weekly_target_hours: f64,
+    energy_matrix: &HashMap<String, i64>,
+) -> rusqlite::Result<()> {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+    let tracks: Vec<(&str, i64)> = focus_areas
+        .iter()
+        .filter_map(|track| {
+            schedule_category(track)
+                .map(|category| (category, energy_matrix.get(track).copied().unwrap_or(0)))
+        })
+        .collect();
+    if tracks.is_empty() {
+        return Ok(());
+    }
+
+    let mut days: Vec<i64> = tracks
+        .iter()
+        .map(|(_, share)| i64::from(*share > 0))
+        .collect();
+    let mut left = 7 - days.iter().sum::<i64>();
+    while left > 0 {
+        let mut best: Option<usize> = None;
+        for index in 0..tracks.len() {
+            if tracks[index].1 == 0 {
+                continue;
+            }
+            best = match best {
+                Some(current)
+                    if tracks[index].1 * (days[current] + 1)
+                        <= tracks[current].1 * (days[index] + 1) =>
+                {
+                    Some(current)
+                }
+                _ => Some(index),
+            };
+        }
+        let Some(index) = best else { break };
+        days[index] += 1;
+        left -= 1;
+    }
+
+    let mut remaining = days.clone();
+    conn.execute("DELETE FROM weekly_schedule", [])?;
+    for (day_idx, day_name) in DAYS.iter().enumerate() {
+        let mut chosen: Option<usize> = None;
+        for index in 0..tracks.len() {
+            if remaining[index] == 0 {
+                continue;
+            }
+            chosen = match chosen {
+                Some(current)
+                    if remaining[index] * days[current] <= remaining[current] * days[index] =>
+                {
+                    Some(current)
+                }
+                _ => Some(index),
+            };
+        }
+        let Some(index) = chosen else { break };
+        remaining[index] -= 1;
+
+        let (category, share) = tracks[index];
+        let week_mins = weekly_target_hours * 60.0 * share as f64 / 100.0;
+        let per_day = ((week_mins / days[index] as f64 / 5.0).round() * 5.0)
+            .max(if week_mins > 0.0 { 5.0 } else { 0.0 });
+        conn.execute(
+            "INSERT INTO weekly_schedule
+                (day_idx, day_name, category, block_mins, share_pct, focus_plan,
+                 suggested_platforms, app_target, proposal_target)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 0, 0)",
+            params![
+                day_idx as i64,
+                day_name,
+                category,
+                per_day as i64,
+                share,
+                schedule_plan_text(category)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// The chosen tracks as a sorted list, so a reorder alone is not a change.
+fn sorted_tracks(tracks: &[String]) -> Vec<String> {
+    let mut list: Vec<String> = tracks
+        .iter()
+        .map(|track| track.trim().to_lowercase())
+        .collect();
+    list.sort();
+    list.dedup();
+    list
+}
+
+fn stored_schedule_tracks(conn: &Connection) -> rusqlite::Result<Option<Vec<String>>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = ?1",
+            params![SCHEDULE_TRACKS_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|value| serde_json::from_str(&value).ok()))
+}
+
+/// Rebuilds the timetable only when the chosen tracks differ from the tracks
+/// that built it, so manual day edits survive a settings save.
+fn sync_schedule_tracks(
+    conn: &Connection,
+    focus_areas: &[String],
+    weekly_target_hours: f64,
+    energy_matrix: &HashMap<String, i64>,
+) -> rusqlite::Result<()> {
+    let tracks = sorted_tracks(focus_areas);
+    if stored_schedule_tracks(conn)?.as_deref() == Some(tracks.as_slice()) {
+        return Ok(());
+    }
+    rebuild_schedule(conn, focus_areas, weekly_target_hours, energy_matrix)?;
+    let tracks_json = serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO app_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SCHEDULE_TRACKS_KEY, tracks_json],
+    )?;
+    Ok(())
+}
+
 fn today_index(conn: &Connection) -> rusqlite::Result<i64> {
     let dow: i64 = conn.query_row(
         "SELECT CAST(strftime('%w','now','localtime') AS INTEGER)",
@@ -445,20 +597,29 @@ fn load_week(conn: &Connection, schedule: &[ScheduleDay]) -> rusqlite::Result<Ve
     }
 
     let map = category_map(schedule);
-    let total_block: i64 = schedule.iter().map(|day| day.block_mins).sum();
-    let mut buckets = Vec::new();
-    for (category, pct) in WEEK_BUCKETS {
-        let actual: i64 = actual_by_platform
+    let mut buckets: Vec<WeekBucket> = Vec::new();
+    for day in schedule {
+        match buckets
+            .iter_mut()
+            .find(|bucket| bucket.category == day.category)
+        {
+            Some(bucket) => bucket.target_mins += day.block_mins,
+            None => buckets.push(WeekBucket {
+                category: day.category.clone(),
+                target_pct: day.share_pct,
+                target_mins: day.block_mins,
+                actual_mins: 0,
+            }),
+        }
+    }
+    for bucket in buckets.iter_mut() {
+        bucket.actual_mins = actual_by_platform
             .iter()
-            .filter(|(platform, _)| map.get(platform).map(String::as_str) == Some(category))
+            .filter(|(platform, _)| {
+                map.get(platform).map(String::as_str) == Some(bucket.category.as_str())
+            })
             .map(|(_, mins)| *mins)
             .sum();
-        buckets.push(WeekBucket {
-            category: category.to_string(),
-            target_pct: pct,
-            target_mins: ((pct as f64 / 100.0) * total_block as f64).round() as i64,
-            actual_mins: actual,
-        });
     }
     Ok(buckets)
 }
@@ -1092,11 +1253,12 @@ fn review_context() -> Result<(String, HashSet<String>), String> {
 
         let mut sessions: Vec<Value> = Vec::new();
         {
+            // A date range, not LIKE: the range uses the started_at index.
             let mut stmt = conn.prepare(
                 "SELECT platform_id, duration_mins, focus_mode, notes
-                 FROM work_sessions WHERE started_at LIKE ?1",
+                 FROM work_sessions WHERE started_at >= ?1 AND started_at < date(?1, '+1 day')",
             )?;
-            let rows = stmt.query_map(params![format!("{day}%")], |row| {
+            let rows = stmt.query_map(params![day], |row| {
                 Ok(json!({
                     "platform_id": row.get::<_, Option<String>>(0)?,
                     "duration_mins": row.get::<_, i64>(1)?,
@@ -2435,6 +2597,7 @@ fn save_workspace(
                  weekly_target_hours = excluded.weekly_target_hours, energy_matrix = excluded.energy_matrix",
             params![areas, currency, weekly_target_hours, matrix],
         )?;
+        sync_schedule_tracks(tx, focus_areas, weekly_target_hours, energy_matrix)?;
         tx.execute("DELETE FROM workspace_sites", [])?;
         for site in sites {
             tx.execute(
@@ -2523,6 +2686,11 @@ fn begin_workspace_setup() -> Result<WorkspaceState, String> {
         tx.execute(
             "UPDATE workspace_profile SET onboarded_at = NULL, updated_at = datetime('now') WHERE id = 1",
             [],
+        )?;
+        // A fresh setup builds a fresh timetable, even for the same tracks.
+        tx.execute(
+            "DELETE FROM app_meta WHERE key = ?1",
+            params![SCHEDULE_TRACKS_KEY],
         )?;
         query_workspace(tx)
     })
@@ -3363,6 +3531,83 @@ mod tests {
             .iter()
             .all(|d| d.suggested_platforms.is_empty()));
         assert!(dashboard.today_idx >= 0 && dashboard.today_idx <= 6);
+    }
+
+    #[test]
+    fn workspace_setup_builds_the_week_from_the_chosen_tracks() {
+        let (_guard, _dir) = shared_data_dir();
+        let _ = begin_workspace_setup().expect("begin setup");
+        complete_onboarding(OnboardingPayload {
+            focus_areas: Some(vec!["ai-training".into(), "dev".into()]),
+            sites: Some(Vec::new()),
+            workspace_currency: Some("USD".into()),
+            weekly_target_hours: Some(30.0),
+            energy_matrix: Some(HashMap::from([
+                ("ai-training".to_string(), 60),
+                ("dev".to_string(), 40),
+            ])),
+            ..OnboardingPayload::default()
+        })
+        .expect("complete setup");
+
+        let dashboard = get_dashboard().expect("dashboard");
+        let schedule = dashboard.schedule;
+        assert_eq!(schedule.len(), 7);
+        let count = |category: &str| {
+            schedule
+                .iter()
+                .filter(|day| day.category == category)
+                .count()
+        };
+        assert_eq!(count("ai_training"), 4, "60% of the week");
+        assert_eq!(count("dev"), 3, "40% of the week");
+        assert_eq!(count("ai_training") + count("dev"), 7, "no other track");
+        let total: i64 = schedule.iter().map(|day| day.block_mins).sum();
+        assert_eq!(total, 30 * 60, "the blocks add up to the weekly target");
+        let buckets: Vec<&str> = dashboard
+            .week
+            .iter()
+            .map(|bucket| bucket.category.as_str())
+            .collect();
+        assert_eq!(buckets, vec!["ai_training", "dev"], "bars follow the plan");
+    }
+
+    #[test]
+    fn saving_the_same_tracks_keeps_manual_schedule_edits() {
+        let (_guard, _dir) = shared_data_dir();
+        let _ = begin_workspace_setup().expect("begin setup");
+        let tracks = vec!["ai-training".to_string(), "dev".to_string()];
+        let matrix = HashMap::from([("ai-training".to_string(), 60), ("dev".to_string(), 40)]);
+        complete_onboarding(OnboardingPayload {
+            focus_areas: Some(tracks.clone()),
+            sites: Some(Vec::new()),
+            workspace_currency: Some("USD".into()),
+            weekly_target_hours: Some(30.0),
+            energy_matrix: Some(matrix.clone()),
+            ..OnboardingPayload::default()
+        })
+        .expect("complete setup");
+
+        update_schedule(0, Some("my own plan".into()), Some(45)).expect("edit day 0");
+        save_workspace(&tracks, &[], "EUR", 30.0, &matrix).expect("save the same tracks");
+        let schedule = get_dashboard().expect("dashboard").schedule;
+        assert_eq!(
+            schedule[0].focus_plan, "my own plan",
+            "manual text survives"
+        );
+        assert_eq!(schedule[0].block_mins, 45, "manual block survives");
+
+        let dev_only = HashMap::from([("dev".to_string(), 100)]);
+        save_workspace(&["dev".to_string()], &[], "EUR", 30.0, &dev_only).expect("save new tracks");
+        let schedule = get_dashboard().expect("dashboard").schedule;
+        assert!(
+            schedule.iter().all(|day| day.category == "dev"),
+            "new tracks rebuild the week"
+        );
+        assert!(
+            schedule.iter().all(|day| day.focus_plan != "my own plan"),
+            "the rebuild replaces the old day text"
+        );
     }
 
     #[test]

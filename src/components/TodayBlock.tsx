@@ -44,6 +44,24 @@ const CATEGORIES: Record<string, CategoryMeta> = {
     chip: "border-rose-400/25 bg-rose-400/[0.09]",
     hex: "#FF2A5F",
   },
+  learning: {
+    label: "Learning",
+    text: "text-sky-300",
+    chip: "border-sky-400/25 bg-sky-400/[0.09]",
+    hex: "#38BDF8",
+  },
+  dev: {
+    label: "Dev & Tools",
+    text: "text-orange-300",
+    chip: "border-orange-400/25 bg-orange-400/[0.09]",
+    hex: "#FB923C",
+  },
+  general: {
+    label: "General",
+    text: "text-slate-300",
+    chip: "border-white/10 bg-white/[0.05]",
+    hex: "#94A3B8",
+  },
 };
 
 function meta(category: string): CategoryMeta {

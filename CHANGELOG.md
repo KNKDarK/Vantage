@@ -4,6 +4,15 @@ All notable changes to Vantage are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Faster reads on a long history. Migration 0008 adds indexes for sessions, payouts, notes, pipeline dates and site roles. On 200,000 sessions the platform totals view drops from 3.2 s to about 65 ms, and the week meter from 247 ms to 12 ms. No feature is removed.
+- The evening review reads one day of sessions with a date range instead of a text match, so it uses the new date index.
+
+### Fixed
+- The week plan follows the tracks picked in workspace setup. It rebuilds only when the chosen tracks change, so manual edits to a day text survive a settings save. The week bars now follow the plan's tracks, including Dev, Learning and General.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

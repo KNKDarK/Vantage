@@ -128,7 +128,8 @@ python me.py todos list
 AI features (Evening Digest and Sunday Weekly Debrief) are completely optional. To enable them:
 1. Copy `config.example.json` to `%LOCALAPPDATA%\Vantage\config.json` (or edit the auto-created `config.json`).
 2. Set `llama_server_bin` to your local `llama-server.exe` path and `model_path` to a local `.gguf` model.
-3. By default, Vantage only contacts `http://127.0.0.1:8080`. When no server or model is configured, all non-AI features continue working normally.
+3. Vantage finds the GPU with the most video memory. It reads the real size from the display driver, because the Windows summary value stops at about 4 GB and hides a bigger card. If the card has 2 GB or more, and the model file fits in it, Vantage starts `llama-server` with `--n-gpu-layers 99`. A smaller card, or no card, keeps the model on the CPU. To choose the layers yourself, add `--n-gpu-layers N` to `llama_extra_args`; your value is used as it is.
+4. By default, Vantage only contacts `http://127.0.0.1:8080`. When no server or model is configured, all non-AI features continue working normally.
 
 ## Documentation
 

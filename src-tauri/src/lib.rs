@@ -132,12 +132,8 @@ impl Default for AppConfig {
             llama_health_url: "http://127.0.0.1:8080/health".into(),
             llama_server_bin: String::new(),
             model_path: String::new(),
-            llama_extra_args: vec![
-                "--n-gpu-layers".into(),
-                "12".into(),
-                "--ctx-size".into(),
-                "4096".into(),
-            ],
+            // GPU layers are chosen at start: see `gpu_offload_layers`.
+            llama_extra_args: vec!["--ctx-size".into(), "4096".into()],
             git_repos: Vec::new(),
         }
     }
@@ -1412,6 +1408,90 @@ fn llama_port_from_url(url: &str) -> Option<String> {
     Some(port.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct GpuInfo {
+    name: String,
+    memory_mb: i64,
+}
+
+/// Below this the model stays on the CPU.
+const GPU_MIN_MB: i64 = 2_048;
+
+/// Finds the GPU with the most video memory. Runs once per app start, and only
+/// when an AI feature needs the server.
+fn detect_gpu() -> Option<GpuInfo> {
+    static CACHED: OnceLock<Option<GpuInfo>> = OnceLock::new();
+    CACHED.get_or_init(read_gpu_info).clone()
+}
+
+#[cfg(windows)]
+fn read_gpu_info() -> Option<GpuInfo> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // `AdapterRAM` is 32-bit, so Windows caps it near 4 GB and a bigger card
+    // looks small. The display driver keeps the real size as a 64-bit value in
+    // its registry key, so take that first and fall back to AdapterRAM.
+    let script = r#"$key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+$size = @{}
+Get-ChildItem $key | ForEach-Object { $p = Get-ItemProperty $_.PSPath; if ($p.DriverDesc) { $size[$p.DriverDesc] = [int64]$p.'HardwareInformation.qwMemorySize' } }
+Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Remote' } | ForEach-Object { "$([int64]$size[$_.Name]);$([int64]$_.AdapterRAM);$($_.Name)" }"#;
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    parse_gpu_list(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(windows))]
+fn read_gpu_info() -> Option<GpuInfo> {
+    None
+}
+
+/// Reads `registry;adapter;name` lines and returns the card with the most video
+/// memory. Uses the larger of the two sizes, so a card with no registry value
+/// still counts with its AdapterRAM size.
+fn parse_gpu_list(text: &str) -> Option<GpuInfo> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.trim().splitn(3, ';');
+            let registry: i64 = fields.next()?.trim().parse().unwrap_or(0);
+            let adapter: i64 = fields.next()?.trim().parse().unwrap_or(0);
+            let name = fields.next()?.trim();
+            let bytes = registry.max(adapter);
+            if bytes <= 0 || name.is_empty() {
+                return None;
+            }
+            Some(GpuInfo {
+                name: name.to_string(),
+                memory_mb: bytes / (1024 * 1024),
+            })
+        })
+        .max_by_key(|gpu| gpu.memory_mb)
+}
+
+/// GPU layers to add for this start, or None to let the user's arguments stand.
+/// Needs at least 2 GB of video memory, and enough room for the model file.
+fn gpu_offload_layers(extra_args: &[String], gpu: Option<&GpuInfo>, model_mb: i64) -> Option<u32> {
+    let user_set_layers = extra_args
+        .iter()
+        .any(|arg| arg == "-ngl" || arg == "--n-gpu-layers" || arg.starts_with("--n-gpu-layers="));
+    if user_set_layers {
+        return None;
+    }
+    let gpu = gpu?;
+    if gpu.memory_mb < GPU_MIN_MB {
+        return None;
+    }
+    // Keep a fifth of the video memory for the screen and the context.
+    let room_mb = gpu.memory_mb * 4 / 5;
+    if model_mb > 0 && model_mb > room_mb {
+        return None;
+    }
+    Some(99)
+}
+
 // Starts llama-server on demand when config.json points at a local binary.
 // The guard kills the child when dropped if Vantage started it.
 fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
@@ -1441,12 +1521,22 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
         ));
     }
 
+    let gpu = detect_gpu();
+    let model_mb = fs::metadata(model)
+        .map(|meta| (meta.len() / (1024 * 1024)) as i64)
+        .unwrap_or(0);
+    let mut args = cfg.llama_extra_args.clone();
+    if let Some(layers) = gpu_offload_layers(&cfg.llama_extra_args, gpu.as_ref(), model_mb) {
+        args.push("--n-gpu-layers".into());
+        args.push(layers.to_string());
+    }
+
     let child = Command::new(bin)
         .arg("-m")
         .arg(model)
         .arg("--port")
         .arg(configured_llama_port(cfg))
-        .args(&cfg.llama_extra_args)
+        .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1465,8 +1555,18 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
         std::thread::sleep(Duration::from_secs(1));
     }
     if !llama_healthy(&cfg.llama_health_url) {
+        let gpu_note = match &gpu {
+            Some(found) if found.memory_mb >= GPU_MIN_MB => {
+                format!("GPU in use: {} ({} MB). ", found.name, found.memory_mb)
+            }
+            Some(found) => format!(
+                "The GPU ({}, {} MB) has less than the recommended 2 GB of video memory, so the model runs on the CPU. ",
+                found.name, found.memory_mb
+            ),
+            None => "No GPU was detected, so the model runs on the CPU. A GPU with 2 GB or more of video memory is recommended. ".to_string(),
+        };
         return Err(format!(
-            "llama-server did not become healthy within 45s. Check \"model_path\" and \
+            "{gpu_note}llama-server did not become healthy within 45s. Check \"model_path\" and \
              \"llama_server_bin\" in {}. Everything else in Vantage keeps working.",
             config_path.display()
         ));
@@ -3651,6 +3751,91 @@ mod tests {
             fs::read_to_string(dir.join(db::CONFIG_FILE)).unwrap(),
             r#"{"model_path":"mine"}"#
         );
+    }
+
+    /// Prints what Vantage finds on this machine. Run by hand:
+    /// cargo test reports_detected_gpu -- --ignored --nocapture
+    #[test]
+    #[ignore = "reads the real GPU"]
+    fn reports_detected_gpu() {
+        let gpu = detect_gpu();
+        println!("detected: {gpu:?}");
+        let cfg = load_config();
+        let model_mb = fs::metadata(cfg.model_path.trim())
+            .map(|meta| (meta.len() / (1024 * 1024)) as i64)
+            .unwrap_or(0);
+        println!("model MB: {model_mb}");
+        println!(
+            "layers to add: {:?}",
+            gpu_offload_layers(&cfg.llama_extra_args, gpu.as_ref(), model_mb)
+        );
+    }
+
+    #[test]
+    fn real_video_memory_beats_the_capped_value() {
+        let cards = "536870912;536870912;AMD Radeon(TM) Graphics\n4278190080;4278190080;AMD Radeon(TM) RX 6500M";
+        let gpu = parse_gpu_list(cards).expect("one card is listed");
+        assert_eq!(gpu.name, "AMD Radeon(TM) RX 6500M");
+        assert_eq!(gpu.memory_mb, 4_080);
+
+        let big = "4278190080;4278190080;Big Card\n8589934592;4278190080;Big Card";
+        assert_eq!(parse_gpu_list(big).map(|gpu| gpu.memory_mb), Some(8_192));
+        assert_eq!(parse_gpu_list(""), None);
+        assert_eq!(parse_gpu_list("0;0;No memory"), None);
+        assert_eq!(
+            gpu_offload_layers(&[], parse_gpu_list(big).as_ref(), 2_376),
+            Some(99),
+            "a card above the 4 GB cap still gets the layers"
+        );
+    }
+
+    #[test]
+    fn adapter_ram_covers_a_card_without_a_registry_size() {
+        // A driver that keeps no qwMemorySize prints an empty string, which the
+        // script writes as 0. The AdapterRAM value must still count.
+        let no_registry = "0;4278190080;Older Card";
+        let gpu = parse_gpu_list(no_registry).expect("AdapterRAM is used");
+        assert_eq!(gpu.name, "Older Card");
+        assert_eq!(gpu.memory_mb, 4_080);
+        assert_eq!(gpu_offload_layers(&[], Some(&gpu), 2_376), Some(99));
+
+        // The registry size wins when it is the larger one.
+        let both = "8589934592;4278190080;Big Card";
+        assert_eq!(parse_gpu_list(both).map(|gpu| gpu.memory_mb), Some(8_192));
+
+        // A small AdapterRAM value alone stays below the 2 GB rule.
+        let small = parse_gpu_list("0;1073741824;Small Card").expect("listed");
+        assert_eq!(gpu_offload_layers(&[], Some(&small), 100), None);
+    }
+
+    #[test]
+    fn gpu_layers_follow_detected_memory() {
+        let card = GpuInfo {
+            name: "Test GPU".into(),
+            memory_mb: 4_096,
+        };
+        let user_choice = vec!["--n-gpu-layers".to_string(), "12".to_string()];
+        assert_eq!(
+            gpu_offload_layers(&user_choice, Some(&card), 2_400),
+            None,
+            "the config value wins"
+        );
+        assert_eq!(gpu_offload_layers(&[], Some(&card), 2_400), Some(99));
+        assert_eq!(
+            gpu_offload_layers(&[], Some(&card), 5_000),
+            None,
+            "the model is too big for the card"
+        );
+        let small = GpuInfo {
+            name: "Small GPU".into(),
+            memory_mb: 1_024,
+        };
+        assert_eq!(
+            gpu_offload_layers(&[], Some(&small), 500),
+            None,
+            "under 2 GB stays on the CPU"
+        );
+        assert_eq!(gpu_offload_layers(&[], None, 500), None);
     }
 
     #[test]

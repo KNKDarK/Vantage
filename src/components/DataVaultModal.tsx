@@ -59,21 +59,47 @@ export default function DataVaultModal({
     setConfirmRestorePath(null);
     void refreshBackups();
     let active = true;
+    let inFlight = false;
+    const loadGpu = () => {
+      if (inFlight) return;
+      inFlight = true;
+      api
+        .gpuStatus()
+        .then((status) => {
+          if (!active) return;
+          setGpu(status);
+          setGpuError(false);
+        })
+        .catch(() => {
+          if (active) setGpuError(true);
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
     setGpuError(false);
-    api
-      .gpuStatus()
-      .then((status) => {
-        if (active) setGpu(status);
-      })
-      .catch(() => {
-        if (active) setGpuError(true);
-      });
+    loadGpu();
+    const timer = window.setInterval(loadGpu, 2000);
     return () => {
       active = false;
+      window.clearInterval(timer);
     };
   }, [open, refreshBackups]);
 
   if (!open) return null;
+
+  async function chooseGpu(name: string) {
+    setBusy("gpu");
+    try {
+      const status = await api.setGpuChoice(name);
+      setGpu(status);
+      notify(status.chosen ? `GPU saved: ${status.chosen}` : "GPU set to automatic.", "ok");
+    } catch (err) {
+      notify(errorText(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function savePrefs() {
     const tz = timezone.trim() || "local";
@@ -202,6 +228,24 @@ export default function DataVaultModal({
             </h3>
             {gpu ? (
               <>
+                {gpu.cards.length > 1 && (
+                  <label className="mb-2.5 block space-y-1 font-mono text-[11px]">
+                    <span className="block text-slate-500">GPU CHOICE</span>
+                    <select
+                      value={gpu.chosen ?? ""}
+                      disabled={busy === "gpu"}
+                      onChange={(e) => void chooseGpu(e.target.value)}
+                      className="w-full cursor-pointer border border-white/15 bg-cyber-elevated px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-cyan-400 disabled:opacity-50"
+                    >
+                      <option value="">Automatic (most video memory)</option>
+                      {gpu.cards.map((card) => (
+                        <option key={card.name} value={card.name}>
+                          {card.name} — {card.memoryMb} MB
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <div className="grid gap-2 font-mono text-[11px] sm:grid-cols-3">
                   <div>
                     <span className="block text-slate-500">GPU</span>
@@ -217,6 +261,22 @@ export default function DataVaultModal({
                     <span className="block text-slate-500">GPU LAYERS</span>
                     <span className={`num ${gpu.layers ? "text-emerald-300" : "text-amber-300"}`}>
                       {gpu.layers ? gpu.layers : "0 (CPU)"}
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-2 grid gap-2 border-t border-white/10 pt-2 font-mono text-[11px] sm:grid-cols-2">
+                  <div>
+                    <span className="block text-slate-500">IN USE (LIVE)</span>
+                    <span className={`num ${gpu.usedMb != null ? "text-cyan-300" : "text-slate-400"}`}>
+                      {gpu.usedMb != null ? `${gpu.usedMb} MB` : "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-slate-500">ROOM LEFT</span>
+                    <span className="num text-slate-200">
+                      {gpu.usedMb != null && gpu.memoryMb != null
+                        ? `${Math.max(0, gpu.memoryMb - gpu.usedMb)} MB`
+                        : "—"}
                     </span>
                   </div>
                 </div>

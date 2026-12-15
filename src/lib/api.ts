@@ -30,6 +30,8 @@ export const api = {
 
   gpuStatus: () => invoke<GpuStatus>("gpu_status"),
 
+  setGpuChoice: (name: string) => invoke<GpuStatus>("set_gpu_choice", { name }),
+
   getDashboard: () => invoke<Dashboard>("get_dashboard"),
 
   bumpPipeline: (metric: string, delta: number) =>

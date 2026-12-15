@@ -77,11 +77,19 @@ export type StartupStatus = {
   legacyMessage: string | null;
 };
 
+export type GpuCard = {
+  name: string;
+  memoryMb: number;
+};
+
 export type GpuStatus = {
   name: string | null;
   memoryMb: number | null;
+  usedMb: number | null;
   layers: number | null;
   note: string;
+  chosen: string | null;
+  cards: GpuCard[];
 };
 
 export type ReviewOutcome = {

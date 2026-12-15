@@ -123,6 +123,9 @@ struct AppConfig {
     model_path: String,
     llama_extra_args: Vec<String>,
     git_repos: Vec<String>,
+    // Card name the user chose in VAULT & PREFS. Empty picks the card with
+    // the most video memory.
+    gpu_name: String,
 }
 
 impl Default for AppConfig {
@@ -135,6 +138,7 @@ impl Default for AppConfig {
             // GPU layers are chosen at start: see `gpu_plan`.
             llama_extra_args: vec!["--ctx-size".into(), "4096".into()],
             git_repos: Vec::new(),
+            gpu_name: String::new(),
         }
     }
 }
@@ -1412,52 +1416,52 @@ fn llama_port_from_url(url: &str) -> Option<String> {
 struct GpuInfo {
     name: String,
     memory_mb: i64,
+    luid: Option<String>,
 }
 
 /// Below this the model stays on the CPU.
 const GPU_MIN_MB: i64 = 2_048;
 
-/// Finds the GPU with the most video memory. Runs once per app start, and only
-/// when an AI feature needs the server.
-fn detect_gpu() -> Option<GpuInfo> {
-    static CACHED: OnceLock<Option<GpuInfo>> = OnceLock::new();
-    CACHED.get_or_init(read_gpu_info).clone()
+/// Lists the GPUs on this machine. Runs once per app start, and only when an
+/// AI feature or the GPU panel needs it.
+fn detect_gpus() -> &'static [GpuInfo] {
+    static CACHED: OnceLock<Vec<GpuInfo>> = OnceLock::new();
+    CACHED.get_or_init(read_gpu_info)
 }
 
 #[cfg(windows)]
-fn read_gpu_info() -> Option<GpuInfo> {
+fn read_gpu_info() -> Vec<GpuInfo> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    // `AdapterRAM` is 32-bit, so Windows caps it near 4 GB and a bigger card
-    // looks small. The display driver keeps the real size as a 64-bit value in
-    // its registry key, so take that first and fall back to AdapterRAM.
-    let script = r#"$key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-$size = @{}
-Get-ChildItem $key | ForEach-Object { $p = Get-ItemProperty $_.PSPath; if ($p.DriverDesc) { $size[$p.DriverDesc] = [int64]$p.'HardwareInformation.qwMemorySize' } }
-Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Remote' } | ForEach-Object { "$([int64]$size[$_.Name]);$([int64]$_.AdapterRAM);$($_.Name)" }"#;
+    // The probe reads the real 64-bit video memory from the display driver
+    // registry, falls back to AdapterRAM, and maps each card to its DXGI
+    // adapter ID so live memory counters can be read for the same card.
+    let script = include_str!("gpu_probe.ps1");
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    parse_gpu_list(&String::from_utf8_lossy(&output.stdout))
+        .output();
+    match output {
+        Ok(out) => parse_gpu_list(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[cfg(not(windows))]
-fn read_gpu_info() -> Option<GpuInfo> {
-    None
+fn read_gpu_info() -> Vec<GpuInfo> {
+    Vec::new()
 }
 
-/// Reads `registry;adapter;name` lines and returns the card with the most video
-/// memory. Uses the larger of the two sizes, so a card with no registry value
-/// still counts with its AdapterRAM size.
-fn parse_gpu_list(text: &str) -> Option<GpuInfo> {
+/// Reads `registry;adapter;luid;name` lines. Uses the larger of the two sizes,
+/// so a card with no registry value still counts with its AdapterRAM size.
+fn parse_gpu_list(text: &str) -> Vec<GpuInfo> {
     text.lines()
         .filter_map(|line| {
-            let mut fields = line.trim().splitn(3, ';');
+            let mut fields = line.trim().splitn(4, ';');
             let registry: i64 = fields.next()?.trim().parse().unwrap_or(0);
             let adapter: i64 = fields.next()?.trim().parse().unwrap_or(0);
+            let luid = fields.next()?.trim();
             let name = fields.next()?.trim();
             let bytes = registry.max(adapter);
             if bytes <= 0 || name.is_empty() {
@@ -1466,9 +1470,97 @@ fn parse_gpu_list(text: &str) -> Option<GpuInfo> {
             Some(GpuInfo {
                 name: name.to_string(),
                 memory_mb: bytes / (1024 * 1024),
+                luid: (!luid.is_empty()).then(|| luid.to_string()),
             })
         })
-        .max_by_key(|gpu| gpu.memory_mb)
+        .collect()
+}
+
+/// Returns the card the user chose, or the card with the most video memory
+/// when the choice is empty or the card is gone.
+fn choose_gpu(gpus: &[GpuInfo], choice: &str) -> Option<GpuInfo> {
+    let choice = choice.trim();
+    if !choice.is_empty() {
+        if let Some(gpu) = gpus.iter().find(|gpu| gpu.name == choice) {
+            return Some(gpu.clone());
+        }
+    }
+    gpus.iter().max_by_key(|gpu| gpu.memory_mb).cloned()
+}
+
+/// Counter path for dedicated video memory on one adapter.
+fn gpu_counter_path(luid: &str) -> String {
+    format!("\\GPU Adapter Memory({luid})\\Dedicated Usage")
+}
+
+/// Live dedicated video memory in use on the chosen card, in MB.
+fn gpu_memory_used_mb(gpu: Option<&GpuInfo>) -> Option<i64> {
+    let luid = gpu?.luid.as_deref()?;
+    let bytes = read_counter_bytes(&gpu_counter_path(luid))?;
+    Some((bytes / (1024.0 * 1024.0)).round() as i64)
+}
+
+#[cfg(windows)]
+fn read_counter_bytes(path: &str) -> Option<f64> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[repr(C)]
+    struct FmtCounterValue {
+        status: u32,
+        value: f64,
+    }
+
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(source: *const u16, user_data: usize, query: *mut isize) -> u32;
+        fn PdhAddEnglishCounterW(
+            query: isize,
+            path: *const u16,
+            user_data: usize,
+            counter: *mut isize,
+        ) -> u32;
+        fn PdhCollectQueryData(query: isize) -> u32;
+        fn PdhGetFormattedCounterValue(
+            counter: isize,
+            format: u32,
+            kind: *mut u32,
+            value: *mut FmtCounterValue,
+        ) -> u32;
+        fn PdhCloseQuery(query: isize) -> u32;
+    }
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut query = 0isize;
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+            return None;
+        }
+        let mut counter = 0isize;
+        let added = PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter);
+        let mut value = FmtCounterValue {
+            status: 0,
+            value: 0.0,
+        };
+        let ok = added == 0
+            && PdhCollectQueryData(query) == 0
+            && PdhGetFormattedCounterValue(
+                counter,
+                PDH_FMT_DOUBLE,
+                std::ptr::null_mut(),
+                &mut value,
+            ) == 0
+            && matches!(value.status, 0 | 1)
+            && value.value.is_finite();
+        PdhCloseQuery(query);
+        ok.then_some(value.value.max(0.0))
+    }
+}
+
+#[cfg(not(windows))]
+fn read_counter_bytes(_path: &str) -> Option<f64> {
+    None
 }
 
 /// Reads a layer count the user set in `llama_extra_args`, if there is one.
@@ -1563,7 +1655,7 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
         ));
     }
 
-    let gpu = detect_gpu();
+    let gpu = choose_gpu(detect_gpus(), &cfg.gpu_name);
     let model_mb = fs::metadata(model)
         .map(|meta| (meta.len() / (1024 * 1024)) as i64)
         .unwrap_or(0);
@@ -1904,33 +1996,83 @@ struct StartupStatus {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct GpuCard {
+    name: String,
+    memory_mb: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct GpuStatus {
     name: Option<String>,
     memory_mb: Option<i64>,
+    used_mb: Option<i64>,
     layers: Option<u32>,
     note: String,
+    // Card name saved in config.json. None means automatic.
+    chosen: Option<String>,
+    cards: Vec<GpuCard>,
+}
+
+fn gpu_status_now() -> Result<GpuStatus, String> {
+    let cfg = load_config();
+    let gpus = detect_gpus();
+    let saved = cfg.gpu_name.trim();
+    let gpu = choose_gpu(gpus, saved);
+    let model_mb = fs::metadata(cfg.model_path.trim())
+        .map(|meta| (meta.len() / (1024 * 1024)) as i64)
+        .unwrap_or(0);
+    let (_add, layers, note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
+    // A saved card that is gone falls back to automatic, so the list shows
+    // Automatic instead of a card the user did not pick.
+    let chosen = gpus
+        .iter()
+        .any(|card| card.name == saved)
+        .then(|| saved.to_string());
+    Ok(GpuStatus {
+        name: gpu.as_ref().map(|g| g.name.clone()),
+        memory_mb: gpu.as_ref().map(|g| g.memory_mb),
+        used_mb: gpu_memory_used_mb(gpu.as_ref()),
+        layers,
+        note: note.to_string(),
+        chosen,
+        cards: gpus
+            .iter()
+            .map(|card| GpuCard {
+                name: card.name.clone(),
+                memory_mb: card.memory_mb,
+            })
+            .collect(),
+    })
 }
 
 // Shows the chosen card, its video memory, and the layer count Vantage will
 // pass to llama-server. Runs the GPU probe off the UI thread.
 #[tauri::command]
 async fn gpu_status() -> Result<GpuStatus, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let cfg = load_config();
-        let gpu = detect_gpu();
-        let model_mb = fs::metadata(cfg.model_path.trim())
-            .map(|meta| (meta.len() / (1024 * 1024)) as i64)
-            .unwrap_or(0);
-        let (_add, layers, note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
-        Ok(GpuStatus {
-            name: gpu.as_ref().map(|g| g.name.clone()),
-            memory_mb: gpu.as_ref().map(|g| g.memory_mb),
-            layers,
-            note: note.to_string(),
-        })
+    tauri::async_runtime::spawn_blocking(gpu_status_now)
+        .await
+        .map_err(|_| "Could not read the GPU.".to_string())?
+}
+
+// Saves the GPU choice in config.json. An empty name returns to automatic.
+// The next AI start uses the saved card.
+#[tauri::command]
+async fn set_gpu_choice(name: String) -> Result<GpuStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = name.trim();
+        if !name.is_empty() && !detect_gpus().iter().any(|card| card.name == name) {
+            return Err("That GPU is not on this machine.".to_string());
+        }
+        let mut cfg = load_config();
+        cfg.gpu_name = name.to_string();
+        let text = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| format!("Could not write the config: {e}"))?;
+        write_atomic(&data_dir().join(db::CONFIG_FILE), &text)?;
+        gpu_status_now()
     })
     .await
-    .map_err(|_| "Could not read the GPU.".to_string())?
+    .map_err(|_| "Could not save the GPU choice.".to_string())?
 }
 
 // Reports where Vantage stores its data and how the one-time import of the
@@ -3602,6 +3744,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             startup_status,
             gpu_status,
+            set_gpu_choice,
             get_dashboard,
             bump_pipeline,
             log_work,
@@ -3829,13 +3972,16 @@ mod tests {
     #[test]
     #[ignore = "reads the real GPU"]
     fn reports_detected_gpu() {
-        let gpu = detect_gpu();
-        println!("detected: {gpu:?}");
+        let gpus = detect_gpus();
+        println!("detected: {gpus:?}");
         let cfg = load_config();
+        let gpu = choose_gpu(gpus, &cfg.gpu_name);
+        println!("chosen: {gpu:?}");
         let model_mb = fs::metadata(cfg.model_path.trim())
             .map(|meta| (meta.len() / (1024 * 1024)) as i64)
             .unwrap_or(0);
         println!("model MB: {model_mb}");
+        println!("used MB: {:?}", gpu_memory_used_mb(gpu.as_ref()));
         println!(
             "layers to add: {:?}",
             gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb).0
@@ -3844,17 +3990,46 @@ mod tests {
 
     #[test]
     fn real_video_memory_beats_the_capped_value() {
-        let cards = "536870912;536870912;AMD Radeon(TM) Graphics\n4278190080;4278190080;AMD Radeon(TM) RX 6500M";
-        let gpu = parse_gpu_list(cards).expect("one card is listed");
+        let cards = "536870912;536870912;luid_0x00000000_0x00011C22_phys_0;AMD Radeon(TM) Graphics\n4278190080;4278190080;luid_0x00000000_0x00012CCC_phys_0;AMD Radeon(TM) RX 6500M";
+        let listed = parse_gpu_list(cards);
+        assert_eq!(listed.len(), 2, "both cards are listed");
+        let gpu = choose_gpu(&listed, "").expect("automatic picks one card");
         assert_eq!(gpu.name, "AMD Radeon(TM) RX 6500M");
         assert_eq!(gpu.memory_mb, 4_080);
-
-        let big = "4278190080;4278190080;Big Card\n8589934592;4278190080;Big Card";
-        assert_eq!(parse_gpu_list(big).map(|gpu| gpu.memory_mb), Some(8_192));
-        assert_eq!(parse_gpu_list(""), None);
-        assert_eq!(parse_gpu_list("0;0;No memory"), None);
         assert_eq!(
-            gpu_plan(&[], parse_gpu_list(big).as_ref(), 2_376).0,
+            gpu.luid.as_deref(),
+            Some("luid_0x00000000_0x00012CCC_phys_0")
+        );
+        assert_eq!(
+            gpu_counter_path("luid_0x00000000_0x00012CCC_phys_0"),
+            "\\GPU Adapter Memory(luid_0x00000000_0x00012CCC_phys_0)\\Dedicated Usage"
+        );
+
+        // The saved choice wins over the card with the most memory.
+        let picked = choose_gpu(&listed, "AMD Radeon(TM) Graphics").expect("picked card");
+        assert_eq!(picked.name, "AMD Radeon(TM) Graphics");
+        assert_eq!(picked.memory_mb, 512);
+        assert_eq!(
+            gpu_plan(&[], Some(&picked), 2_376).0,
+            None,
+            "a chosen card under 2 GB stays on the CPU"
+        );
+        // A saved card that is no longer present falls back to automatic.
+        assert_eq!(
+            choose_gpu(&listed, "Removed Card").map(|g| g.name),
+            Some("AMD Radeon(TM) RX 6500M".to_string())
+        );
+
+        let big = "4278190080;4278190080;;Big Card\n8589934592;4278190080;;Big Card";
+        let big_listed = parse_gpu_list(big);
+        assert_eq!(
+            choose_gpu(&big_listed, "").map(|gpu| gpu.memory_mb),
+            Some(8_192)
+        );
+        assert!(parse_gpu_list("").is_empty());
+        assert!(parse_gpu_list("0;0;;No memory").is_empty());
+        assert_eq!(
+            gpu_plan(&[], choose_gpu(&big_listed, "").as_ref(), 2_376).0,
             Some(99),
             "a card above the 4 GB cap still gets the layers"
         );
@@ -3864,18 +4039,22 @@ mod tests {
     fn adapter_ram_covers_a_card_without_a_registry_size() {
         // A driver that keeps no qwMemorySize prints an empty string, which the
         // script writes as 0. The AdapterRAM value must still count.
-        let no_registry = "0;4278190080;Older Card";
-        let gpu = parse_gpu_list(no_registry).expect("AdapterRAM is used");
+        let no_registry = "0;4278190080;;Older Card";
+        let gpu = choose_gpu(&parse_gpu_list(no_registry), "").expect("AdapterRAM is used");
         assert_eq!(gpu.name, "Older Card");
         assert_eq!(gpu.memory_mb, 4_080);
+        assert_eq!(gpu.luid, None);
         assert_eq!(gpu_plan(&[], Some(&gpu), 2_376).0, Some(99));
 
         // The registry size wins when it is the larger one.
-        let both = "8589934592;4278190080;Big Card";
-        assert_eq!(parse_gpu_list(both).map(|gpu| gpu.memory_mb), Some(8_192));
+        let both = "8589934592;4278190080;;Big Card";
+        assert_eq!(
+            choose_gpu(&parse_gpu_list(both), "").map(|gpu| gpu.memory_mb),
+            Some(8_192)
+        );
 
         // A small AdapterRAM value alone stays below the 2 GB rule.
-        let small = parse_gpu_list("0;1073741824;Small Card").expect("listed");
+        let small = choose_gpu(&parse_gpu_list("0;1073741824;;Small Card"), "").expect("listed");
         assert_eq!(gpu_plan(&[], Some(&small), 100).0, None);
     }
 
@@ -3896,6 +4075,7 @@ mod tests {
         let card = GpuInfo {
             name: "Test GPU".into(),
             memory_mb: 4_096,
+            luid: None,
         };
         let user_choice = vec!["--n-gpu-layers".to_string(), "12".to_string()];
         assert_eq!(
@@ -3919,6 +4099,7 @@ mod tests {
         let small = GpuInfo {
             name: "Small GPU".into(),
             memory_mb: 1_024,
+            luid: None,
         };
         assert_eq!(
             gpu_plan(&[], Some(&small), 500).0,

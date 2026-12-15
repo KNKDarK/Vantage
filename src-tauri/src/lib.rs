@@ -1626,6 +1626,63 @@ fn gpu_plan(
     )
 }
 
+/// True when `llama_extra_args` already sets the CPU thread count.
+fn user_cpu_threads(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(arg.as_str(), "-t" | "--threads" | "-tb" | "--threads-batch")
+            || arg.starts_with("--threads=")
+            || arg.starts_with("-t=")
+            || arg.starts_with("--threads-batch=")
+            || arg.starts_with("-tb=")
+    })
+}
+
+/// Loading the model on the CPU takes longer than on the GPU, and a busy
+/// machine can need more time, so the CPU path waits longer.
+fn llama_start_timeout_secs(on_cpu: bool) -> u64 {
+    if on_cpu {
+        120
+    } else {
+        45
+    }
+}
+
+fn cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+/// Arguments for a llama-server start. Adds the GPU layer count when Vantage
+/// chose it. On the CPU path, passes every core to llama-server unless the
+/// user's arguments already set the thread count.
+fn llama_start_args(
+    extra_args: &[String],
+    layers: Option<u32>,
+    running_layers: Option<u32>,
+    threads: usize,
+) -> Vec<String> {
+    let mut args = extra_args.to_vec();
+    if let Some(layers) = layers {
+        args.push("--n-gpu-layers".into());
+        args.push(layers.to_string());
+    }
+    let on_cpu = running_layers.unwrap_or(0) == 0;
+    if on_cpu {
+        // llama-server defaults to auto offload, so pass zero layers to keep
+        // the CPU path on the CPU. A user layer argument is kept as it is.
+        if layers.is_none() && user_gpu_layers(extra_args).is_none() {
+            args.push("--n-gpu-layers".into());
+            args.push("0".into());
+        }
+        if !user_cpu_threads(extra_args) {
+            args.push("--threads".into());
+            args.push(threads.max(1).to_string());
+        }
+    }
+    args
+}
+
 // Starts llama-server on demand when config.json points at a local binary.
 // The guard kills the child when dropped if Vantage started it.
 fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
@@ -1659,12 +1716,9 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
     let model_mb = fs::metadata(model)
         .map(|meta| (meta.len() / (1024 * 1024)) as i64)
         .unwrap_or(0);
-    let (layers, _running, cpu_note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
-    let mut args = cfg.llama_extra_args.clone();
-    if let Some(layers) = layers {
-        args.push("--n-gpu-layers".into());
-        args.push(layers.to_string());
-    }
+    let (layers, running, cpu_note) = gpu_plan(&cfg.llama_extra_args, gpu.as_ref(), model_mb);
+    let on_cpu = running.unwrap_or(0) == 0;
+    let args = llama_start_args(&cfg.llama_extra_args, layers, running, cpu_threads());
 
     let child = Command::new(bin)
         .arg("-m")
@@ -1685,7 +1739,8 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
         })?;
     guard.0 = Some(child);
 
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let wait_secs = llama_start_timeout_secs(on_cpu);
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
     while Instant::now() < deadline && !llama_healthy(&cfg.llama_health_url) {
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -1697,7 +1752,7 @@ fn ensure_llama(cfg: &AppConfig) -> Result<(ChildGuard, bool), String> {
             _ => format!("{cpu_note} "),
         };
         return Err(format!(
-            "{gpu_note}llama-server did not become healthy within 45s. Check \"model_path\" and \
+            "{gpu_note}llama-server did not become healthy within {wait_secs}s. Check \"model_path\" and \
              \"llama_server_bin\" in {}. Everything else in Vantage keeps working.",
             config_path.display()
         ));
@@ -4068,6 +4123,56 @@ mod tests {
             user_gpu_layers(&["--ctx-size".to_string(), "4096".to_string()]),
             None
         );
+    }
+
+    #[test]
+    fn cpu_path_uses_all_cores_unless_threads_are_set() {
+        let base = vec!["--ctx-size".to_string(), "4096".to_string()];
+        // No GPU, or a GPU under 2 GB: zero layers and threads are added.
+        assert_eq!(
+            llama_start_args(&base, None, None, 8),
+            vec![
+                "--ctx-size",
+                "4096",
+                "--n-gpu-layers",
+                "0",
+                "--threads",
+                "8"
+            ]
+        );
+        // A user layer value of 0 is kept and not added twice.
+        let mut user_zero = base.clone();
+        user_zero.push("--n-gpu-layers=0".into());
+        assert_eq!(
+            llama_start_args(&user_zero, None, Some(0), 8),
+            vec!["--ctx-size", "4096", "--n-gpu-layers=0", "--threads", "8"]
+        );
+        // GPU path: layers are added, threads are left alone.
+        assert_eq!(
+            llama_start_args(&base, Some(99), Some(99), 8),
+            vec!["--ctx-size", "4096", "--n-gpu-layers", "99"]
+        );
+        // The user's own thread count wins.
+        for flag in ["-t", "--threads", "--threads=4"] {
+            let mut args = base.clone();
+            if flag.contains('=') {
+                args.push(flag.to_string());
+            } else {
+                args.push(flag.to_string());
+                args.push("4".to_string());
+            }
+            let mut expected = args.clone();
+            expected.push("--n-gpu-layers".into());
+            expected.push("0".into());
+            assert_eq!(
+                llama_start_args(&args, None, None, 8),
+                expected,
+                "{flag} keeps the user value and zero layers is added"
+            );
+        }
+        assert!(cpu_threads() >= 1);
+        assert_eq!(llama_start_timeout_secs(true), 120);
+        assert_eq!(llama_start_timeout_secs(false), 45);
     }
 
     #[test]

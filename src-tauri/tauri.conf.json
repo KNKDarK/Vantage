@@ -41,12 +41,12 @@
     "licenseFile": "../LICENSE",
     "shortDescription": "Local-first Windows productivity and earnings tracker.",
     "windows": {
+      "allowDowngrades": false,
       "wix": {
         "upgradeCode": "494dbddf-df30-5227-b84c-40f339ea08d2"
       },
       "nsis": {
-        "installMode": "currentUser",
-        "allowDowngrades": false
+        "installMode": "currentUser"
       }
     },
     "icon": [

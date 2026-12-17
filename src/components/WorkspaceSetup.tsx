@@ -176,7 +176,7 @@ export default function WorkspaceSetup({ initial, operatorName, initialTimezone,
                   {CURRENCY.map((code) => <button key={code} type="button" aria-pressed={currency === code} onClick={() => setCurrency(code)}
                     className={`flex-1 py-2 font-mono text-xs ${currency === code ? "bg-cyan-300/10 text-cyan-100" : "text-slate-500 hover:text-white"}`}>{code}</button>)}
                 </div>
-                <p className="mt-1.5 text-[10px] text-slate-500">Payout records remain in the currencies entered in your ledger.</p>
+                <p className="mt-1.5 text-[10px] text-slate-500">EUR is display-only for workspace budgets; payout records stay in your USD or INR ledger.</p>
               </fieldset>
               <div>
                 <label htmlFor="setup-timezone" className="font-mono text-[10px] uppercase tracking-wider text-slate-400">Timezone</label>

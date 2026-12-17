@@ -98,7 +98,7 @@ test("the installer policy keeps in-place upgrades and blocks silent downgrades"
     "494dbddf-df30-5227-b84c-40f339ea08d2"
   );
   assert.equal(config.bundle.windows.nsis.installMode, "currentUser");
-  assert.equal(config.bundle.windows.nsis.allowDowngrades, false);
+  assert.equal(config.bundle.windows.allowDowngrades, false);
   const workflow = readText(".github/workflows/release.yml");
   assert.match(workflow, /WINDOWS_CERTIFICATE_BASE64/);
   assert.match(workflow, /Get-AuthenticodeSignature/);

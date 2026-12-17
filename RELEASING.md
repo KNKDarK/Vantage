@@ -81,8 +81,9 @@ Release.
   `494dbddf-df30-5227-b84c-40f339ea08d2`; the NSIS setup uses
   `installMode: currentUser`. Install a newer version over an older one of the
   same installer type. Do not install the NSIS setup over an MSI install.
-- **No silent downgrade:** `allowDowngrades: false` is set for NSIS. The MSI
-  also refuses an older version over a newer one. To go down a version, uninstall
+- **No silent downgrade:** `allowDowngrades: false` is set for Windows installers.
+  The MSI refuses an older version over a newer one; NSIS blocks downgrade in
+  silent/passive mode and requires uninstalling first in interactive mode. To go down a version, uninstall
   first, then install the older package, and keep a backup of `vantage.db`.
 - **Checksums:** Every release publishes `SHA256SUMS.txt` with entries for both
   the MSI and NSIS files. The workflow checks that both artifacts exist and

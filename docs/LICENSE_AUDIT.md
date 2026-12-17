@@ -38,7 +38,9 @@ Transitive license counts from `package-lock.json`:
 ## Rust / Tauri Dependencies (`src-tauri/Cargo.lock`)
 
 Direct dependencies (`src-tauri/Cargo.toml`):
-- `tauri`, `tauri-build`, `tauri-plugin-single-instance`, `serde`, `serde_json`, `rusqlite` (`bundled`), `reqwest`
+- `tauri`, `tauri-build`, `tauri-plugin-single-instance`, `serde`, `serde_json`, `rusqlite` (`bundled`), `reqwest`, `jiff`
+
+`jiff` 0.2.46 and its timezone database crates declare `Unlicense OR MIT`; they are included in the transitive license counts above. The default Windows feature set bundles IANA timezone data and uses Windows timezone APIs, so named-zone lookup does not require system zoneinfo files.
 
 Transitive license counts from `cargo metadata --format-version 1`:
 - `MIT OR Apache-2.0` / `Apache-2.0 OR MIT` / `MIT/Apache-2.0` / `Apache-2.0/MIT` / `Apache-2.0 / MIT`: 287

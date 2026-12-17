@@ -992,7 +992,7 @@ fn bump_pipeline(metric: String, delta: i64) -> Result<Dashboard, String> {
     let delta = delta.clamp(-999, 999);
 
     let ready = ensure_ready()?;
-    let conn = open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         let day = today(tx)?;
         let prev: i64 = tx.query_row(
@@ -1046,7 +1046,7 @@ fn log_work(
     let session_note = session_note.trim().to_string();
 
     let ready = ensure_ready()?;
-    let conn = open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         tx.execute(
             "INSERT OR IGNORE INTO platforms (id, status) VALUES (?1, 'active')",
@@ -1121,7 +1121,7 @@ fn record_payout(platform_id: String, usd: f64, inr: Option<f64>) -> Result<Dash
     }
 
     let ready = ensure_ready()?;
-    let conn = open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         tx.execute(
             "INSERT OR IGNORE INTO platforms (id, status) VALUES (?1, 'active')",
@@ -2648,9 +2648,8 @@ fn evaluate_week_blocking(reason: String) -> Result<WeekEvaluation, String> {
         return Err("Write a few sentences about the week before asking for a score.".into());
     }
 
-    let is_sunday = with_conn(|conn| {
-        Ok(zoned_now(conn).date().weekday() == jiff::civil::Weekday::Sunday)
-    })?;
+    let is_sunday =
+        with_conn(|conn| Ok(zoned_now(conn).date().weekday() == jiff::civil::Weekday::Sunday))?;
     if !is_sunday {
         return Err("The weekly debrief is scored on Sundays only. Keep the reason saved and submit it on Sunday.".into());
     }
@@ -3466,8 +3465,7 @@ fn get_client_state() -> Result<ClientState, String> {
 #[tauri::command]
 fn migrate_local_storage(payload: LocalStorageMigrationPayload) -> Result<ClientState, String> {
     let ready = ensure_ready()?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     if !ready.data_dir.join(db::LOCALSTORAGE_MARKER_FILE).is_file() {
         // Restored or reset database: never merge old webview localStorage on it.
         return load_client_state(&conn).map_err(|_| {
@@ -3527,8 +3525,7 @@ fn add_xp(delta: i64) -> Result<OperatorState, String> {
         return with_conn(query_operator_state);
     }
     let ready = ensure_ready()?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         tx.execute(
             "UPDATE operator_state SET xp = MAX(0, xp + ?1), updated_at = datetime('now') WHERE id = 1",
@@ -3541,8 +3538,7 @@ fn add_xp(delta: i64) -> Result<OperatorState, String> {
 #[tauri::command]
 fn register_visit(day: String) -> Result<OperatorState, String> {
     let ready = ensure_ready()?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         let current = query_operator_state(tx)?;
         let merged = merge_visit_days(current.visit_days, vec![day]);
@@ -3558,8 +3554,7 @@ fn register_visit(day: String) -> Result<OperatorState, String> {
 #[tauri::command]
 fn save_debrief(reason: String, result: Option<Value>) -> Result<OperatorState, String> {
     let ready = ensure_ready()?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     let result_json = result.as_ref().and_then(|v| serde_json::to_string(v).ok());
     db::with_immediate_tx(&conn, |tx| {
         if result_json.is_some() {
@@ -3618,8 +3613,7 @@ fn update_preferences(
     let norm_categories = preferred_categories.as_deref().map(normalize_categories);
     let norm_platforms = preferred_platforms.as_deref().map(normalize_platform_ids);
     let ready = ensure_ready()?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         if let Some(c) = norm_curr {
             tx.execute("UPDATE user_preferences SET currency = ?1, updated_at = datetime('now') WHERE id = 1", params![c])?;
@@ -3818,8 +3812,7 @@ fn save_workspace(
         return Err("Weekly energy shares must match selected tracks and total 100%.".into());
     }
     let ready = ensure_ready()?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         let areas = serde_json::to_string(focus_areas).unwrap_or_else(|_| "[]".into());
         let matrix = serde_json::to_string(energy_matrix).unwrap_or_else(|_| "{}".into());
@@ -4097,7 +4090,7 @@ fn save_operator_gate_with_ready(
                 && verifier.bytes().all(|c| c.is_ascii_hexdigit()) => {}
         _ => return Err("Local PIN verifier is invalid.".into()),
     }
-    let conn = open_database(&ready)?;
+    let conn = open_database(ready)?;
     let result: Result<Result<OperatorGate, String>, String> = db::with_immediate_tx(&conn, |tx| {
         let existing = query_operator_gate(tx)?;
         let existing_verifier = existing
@@ -4152,7 +4145,7 @@ fn save_operator_gate(
 #[tauri::command]
 fn begin_workspace_setup() -> Result<WorkspaceState, String> {
     let ready = ensure_ready()?;
-    let conn = open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         tx.execute(
             "UPDATE user_preferences SET onboarding_completed = 0, updated_at = datetime('now') WHERE id = 1",
@@ -4251,7 +4244,7 @@ fn reset_workspace_data_with_ready(
     if !Path::new(&backup.path).is_file() {
         return Err("Safety backup was not written; workspace data reset aborted.".into());
     }
-    let conn = open_database(&ready)?;
+    let conn = open_database(ready)?;
     db::with_immediate_tx(&conn, |tx| {
         tx.execute_batch(
             "DELETE FROM notes;
@@ -4899,8 +4892,7 @@ fn export_json(dest_path: Option<String>) -> Result<ExportReport, String> {
             .join(format!("vantage-export-{}.json", unix_stamp())),
     };
     let target = db::confine_file_destination(&ready.data_dir, "exports", &candidate, &["json"])?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     export_json_to_path(&conn, &target)
 }
 
@@ -4915,8 +4907,7 @@ fn export_csv(dest_dir: Option<String>) -> Result<CsvExportReport, String> {
             .join(format!("vantage-csv-{}", unix_stamp())),
     };
     let target = db::confine_csv_directory(&ready.data_dir, &candidate)?;
-    let conn =
-        open_database(&ready)?;
+    let conn = open_database(ready)?;
     export_csv_to_dir(&conn, &target)
 }
 
@@ -7347,17 +7338,10 @@ finally:
         assert_eq!(rust_doc["app"], "Vantage");
         let exported_at = rust_doc["exportedAt"].as_str().expect("exportedAt string");
         assert!(
-            exported_at.len() == 20
-                && exported_at.ends_with('Z')
-                && exported_at.contains('T'),
+            exported_at.len() == 20 && exported_at.ends_with('Z') && exported_at.contains('T'),
             "exportedAt must be UTC ISO-8601: {exported_at}"
         );
-        let mut rust_keys: Vec<String> = rust_doc
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let mut rust_keys: Vec<String> = rust_doc.as_object().unwrap().keys().cloned().collect();
         rust_keys.sort();
         let expected_keys = [
             "app",
@@ -7404,6 +7388,7 @@ finally:
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
+        assert_eq!(rust_csv_files.len(), expected_csv_files.len());
         for name in expected_csv_files {
             assert!(rust_csv_files.contains(&name.to_string()), "missing {name}");
             let content = fs::read_to_string(rust_csv.join(name)).unwrap();
@@ -7450,12 +7435,8 @@ finally:
         let python_doc: Value =
             serde_json::from_str(&fs::read_to_string(&python_json).unwrap()).unwrap();
         assert_camel_case_keys(&python_doc);
-        let mut python_keys: Vec<String> = python_doc
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let mut python_keys: Vec<String> =
+            python_doc.as_object().unwrap().keys().cloned().collect();
         python_keys.sort();
         assert_eq!(python_keys, rust_keys);
         let mut rust_without_time = rust_doc.clone();
@@ -7492,6 +7473,7 @@ finally:
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
+        assert_eq!(python_csv_files.len(), expected_csv_files.len());
         for name in expected_csv_files {
             assert!(
                 python_csv_files.contains(&name.to_string()),
@@ -7570,11 +7552,8 @@ finally:
         let dir = db::unique_temp_dir("crash-redact-profile");
         let payload = "sample private note: client paid $9,876.54".to_string();
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let details = panic_report_details(
-            Some(std::panic::Location::caller()),
-            &payload,
-            &backtrace,
-        );
+        let details =
+            panic_report_details(Some(std::panic::Location::caller()), &payload, &backtrace);
         let path = write_crash_report(&dir, &details).unwrap();
         let report = fs::read_to_string(&path).unwrap();
         assert!(report.contains("panic location:"));
@@ -7588,7 +7567,9 @@ finally:
         if let Ok(user) = std::env::var("USERNAME") {
             if user.len() > 2 {
                 assert!(
-                    !report.to_lowercase().contains(&format!("\\users\\{}", user.to_lowercase())),
+                    !report
+                        .to_lowercase()
+                        .contains(&format!("\\users\\{}", user.to_lowercase())),
                     "user profile name leaked: {report}"
                 );
             }
@@ -7613,11 +7594,7 @@ finally:
         assert!(long.contains("Exit code: 7"), "{long}");
         assert!(long.chars().count() < 400, "diagnostics must be bounded");
         assert!(format_llama_failure(None, b"", 64).contains("No stderr"));
-        let redacted = format_llama_failure(
-            Some(2),
-            b"error at C:\\Users\\Alice\\model.gguf",
-            256,
-        );
+        let redacted = format_llama_failure(Some(2), b"error at C:\\Users\\Alice\\model.gguf", 256);
         assert!(redacted.contains("<USER_PROFILE>"), "{redacted}");
         assert!(!redacted.contains("Alice"));
 

@@ -1145,7 +1145,7 @@ class Wave5HardeningTests(unittest.TestCase):
                 ],
             )
             raw = (out_dir / "todos.csv").read_bytes()
-            self.assertIn(b"plain\r\n", raw)
+            self.assertIn(b",plain,0,high,", raw)
             self.assertTrue(raw.endswith(b"\r\n"))
             self.assertEqual(raw.replace(b"\r\n", b"").find(b"\n"), -1, "no bare LF")
 

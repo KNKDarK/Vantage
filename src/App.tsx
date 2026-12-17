@@ -3,16 +3,19 @@ import { api, errorText } from "./lib/api";
 import OperatorLogin from "./components/OperatorLogin";
 import WorkspaceSetup from "./components/WorkspaceSetup";
 import type {
+  ClientState,
   Dashboard,
   DebriefResult,
   Note,
   NoteFilter,
+  OperatorState,
   Toast,
   TodoItem,
   UserPreferences,
   OperatorGate,
   WorkspaceState,
 } from "./lib/types";
+import { clientLoadPlan, type ClientLoadMode } from "./lib/sessionLoad";
 import { longDate } from "./lib/format";
 import { dayPlatforms } from "./lib/schedule";
 import { audio } from "./lib/audio";
@@ -152,39 +155,48 @@ export default function App() {
   }, [notify, sessionActive]);
 
   // One-time idempotent migration of localStorage todos/rewards/prefs into SQLite.
-  const hydrateClientState = useCallback(async () => {
+  // Restore reloads SQLite directly and skips migration and visit registration.
+  const hydrateClientState = useCallback(async (mode: ClientLoadMode = "startup") => {
+    const plan = clientLoadPlan(mode);
     try {
-      const legacyTodos = parseTodos(localStorage.getItem(TODO_STORAGE_KEY));
-      const rawDays = localStorage.getItem(STREAK_KEY);
-      let visitDays: string[] = [];
-      try {
-        const parsed = rawDays ? (JSON.parse(rawDays) as unknown) : [];
-        if (Array.isArray(parsed)) visitDays = parsed.filter((d): d is string => typeof d === "string");
-      } catch {
-        visitDays = [];
+      let state: ClientState;
+      if (plan.migrateLocalStorage) {
+        const legacyTodos = parseTodos(localStorage.getItem(TODO_STORAGE_KEY));
+        const rawDays = localStorage.getItem(STREAK_KEY);
+        let visitDays: string[] = [];
+        try {
+          const parsed = rawDays ? (JSON.parse(rawDays) as unknown) : [];
+          if (Array.isArray(parsed)) visitDays = parsed.filter((d): d is string => typeof d === "string");
+        } catch {
+          visitDays = [];
+        }
+        const rawDebriefResult = localStorage.getItem("vantage.debrief.result");
+        let debriefRes: DebriefResult | null = null;
+        try {
+          debriefRes = rawDebriefResult ? (JSON.parse(rawDebriefResult) as DebriefResult) : null;
+        } catch {
+          debriefRes = null;
+        }
+        const rawXp = localStorage.getItem(XP_KEY);
+        state = await api.migrateLocalStorage({
+          todos: legacyTodos,
+          xp: rawXp !== null ? readNumber(XP_KEY, 0) : undefined,
+          visitDays,
+          currency: localStorage.getItem(CURRENCY_KEY) === "INR" ? "INR" : localStorage.getItem(CURRENCY_KEY) === "USD" ? "USD" : undefined,
+          soundEnabled: localStorage.getItem(SOUND_KEY) !== null ? localStorage.getItem(SOUND_KEY) !== "0" : undefined,
+          debriefReason: localStorage.getItem("vantage.debrief.reason") ?? undefined,
+          debriefResult: debriefRes ?? undefined,
+        });
+      } else {
+        state = await api.getClientState();
       }
-      const rawDebriefResult = localStorage.getItem("vantage.debrief.result");
-      let debriefRes: DebriefResult | null = null;
-      try {
-        debriefRes = rawDebriefResult ? (JSON.parse(rawDebriefResult) as DebriefResult) : null;
-      } catch {
-        debriefRes = null;
-      }
-      const rawXp = localStorage.getItem(XP_KEY);
-      const state = await api.migrateLocalStorage({
-        todos: legacyTodos,
-        xp: rawXp !== null ? readNumber(XP_KEY, 0) : undefined,
-        visitDays,
-        currency: localStorage.getItem(CURRENCY_KEY) === "INR" ? "INR" : localStorage.getItem(CURRENCY_KEY) === "USD" ? "USD" : undefined,
-        soundEnabled: localStorage.getItem(SOUND_KEY) !== null ? localStorage.getItem(SOUND_KEY) !== "0" : undefined,
-        debriefReason: localStorage.getItem("vantage.debrief.reason") ?? undefined,
-        debriefResult: debriefRes ?? undefined,
-      });
-      const visited = await api.registerVisit(isoDay());
+      const visited: OperatorState = plan.registerVisit
+        ? await api.registerVisit(isoDay(new Date(), state.preferences.timezone))
+        : state.operator;
       sqlHydrated.current = true;
       setTodos(state.todos);
       setXp(visited.xp);
-      setStreak(streakFromDays(visited.visitDays));
+      setStreak(streakFromDays(visited.visitDays, new Date(), state.preferences.timezone));
       setDebriefReason(visited.debriefReason);
       setDebriefResult(visited.debriefResult);
       setCurrency(state.preferences.currency);
@@ -200,7 +212,7 @@ export default function App() {
         notify("Could not load workspace setup. Showing Get Started.", "err");
       }
     } catch (err) {
-      setStreak(registerVisit());
+      if (plan.registerVisit) setStreak(registerVisit());
       // Never strand the UI on the loading screen: fall back to a clean start.
       setPrefs((prev) => prev ?? {
         currency: readCurrency(),
@@ -226,7 +238,7 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (sessionActive) void hydrateClientState();
+    if (sessionActive) void hydrateClientState("startup");
   }, [hydrateClientState, sessionActive]);
 
   useEffect(() => {
@@ -404,7 +416,8 @@ export default function App() {
   const wipeLogs = useCallback(async () => {
     setWipingLogs(true);
     try {
-      const next = await api.resetWorkspaceData(true);
+      const confirmation = await api.issueDestructiveConfirmation("reset_workspace_data");
+      const next = await api.resetWorkspaceData(true, confirmation.token);
       absorb(next);
       setTodos([]);
       setModal(null);
@@ -511,8 +524,8 @@ export default function App() {
       profile={gate}
       loadError={gateError}
       onRetry={() => void loadGate()}
-      onContinue={async (profile, intent) => {
-        const saved = await api.saveOperatorGate(profile);
+      onContinue={async (profile, intent, currentPin) => {
+        const saved = await api.saveOperatorGate(profile, currentPin);
         if (intent === "setup") await api.beginWorkspaceSetup();
         setGate(saved);
         setSessionActive(true);
@@ -761,7 +774,7 @@ export default function App() {
         }}
         onRestored={async () => {
           await refresh();
-          await hydrateClientState();
+          await hydrateClientState("restore");
         }}
         notify={notify}
       />

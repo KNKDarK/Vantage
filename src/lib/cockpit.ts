@@ -32,17 +32,31 @@ export function seedXp(d: Dashboard): number {
   return Math.max(0, Math.round(earned));
 }
 
-export function isoDay(date = new Date()): string {
+export function isoDay(date = new Date(), timeZone?: string): string {
+  if (timeZone && timeZone !== "local") {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(date);
+      const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
+      return `${get("year")}-${get("month")}-${get("day")}`;
+    } catch {
+      // Fall through to the browser local date.
+    }
+  }
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${date.getFullYear()}-${month}-${day}`;
 }
 
-export function streakFromDays(days: string[], reference = new Date()): number {
+export function streakFromDays(days: string[], reference = new Date(), timeZone?: string): number {
   const set = new Set(days);
   let streak = 0;
   const cursor = new Date(reference);
-  while (set.has(isoDay(cursor))) {
+  while (set.has(isoDay(cursor, timeZone))) {
     streak += 1;
     cursor.setDate(cursor.getDate() - 1);
   }

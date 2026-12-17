@@ -13,6 +13,7 @@ import type {
   OperatorState,
   RestoreReport,
   ReviewOutcome,
+  DestructiveConfirmation,
   StartupStatus,
   TodoItem,
   UserPreferences,
@@ -82,7 +83,13 @@ export const api = {
 
   getOperatorGate: () => invoke<OperatorGate>("get_operator_gate"),
 
-  saveOperatorGate: (profile: OperatorGate) => invoke<OperatorGate>("save_operator_gate", { profile }),
+  saveOperatorGate: (profile: OperatorGate, currentPin: string | null = null) =>
+    invoke<OperatorGate>("save_operator_gate", { profile, currentPin }),
+
+  issueDestructiveConfirmation: (action: "reset_workspace" | "reset_workspace_data") =>
+    invoke<DestructiveConfirmation>("issue_destructive_confirmation", { action }),
+
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
   beginWorkspaceSetup: () => invoke<WorkspaceState>("begin_workspace_setup"),
 
@@ -104,11 +111,11 @@ export const api = {
     energyMatrix?: EnergyMatrix;
   }) => invoke<ClientState>("complete_onboarding", { payload }),
 
-  resetWorkspace: (confirmPhrase: string) =>
-    invoke<import("./types").ResetWorkspaceReport>("reset_workspace", { confirmPhrase }),
+  resetWorkspace: (confirmPhrase: string, confirmationToken: string) =>
+    invoke<import("./types").ResetWorkspaceReport>("reset_workspace", { confirmPhrase, confirmationToken }),
 
-  resetWorkspaceData: (keepRigs = true) =>
-    invoke<Dashboard>("reset_workspace_data", { keepRigs }),
+  resetWorkspaceData: (keepRigs: boolean, confirmationToken: string) =>
+    invoke<Dashboard>("reset_workspace_data", { keepRigs, confirmationToken }),
 
   updatePreferences: (patch: {
     currency?: string;

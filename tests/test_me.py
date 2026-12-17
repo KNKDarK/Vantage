@@ -2,6 +2,8 @@ import argparse
 import os
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -185,6 +187,60 @@ class MigrationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_migrate_refreshes_history_inside_lock(self):
+        real_split = me._split_sql_statements
+        started = threading.Event()
+        release = threading.Event()
+        guard = threading.Lock()
+        seen = {"first": False}
+
+        def delayed_split(script):
+            with guard:
+                first = not seen["first"]
+                seen["first"] = True
+            if first:
+                started.set()
+                release.wait(5)
+            return real_split(script)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "vantage.db"
+            conn_a = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
+            conn_b = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
+            errors = []
+            results = {}
+
+            def run(name, conn):
+                try:
+                    results[name] = me.migrate(conn)
+                except BaseException as exc:  # noqa: BLE001 - surfaced in assertion
+                    errors.append((name, exc))
+
+            try:
+                with mock.patch.object(me, "_split_sql_statements", side_effect=delayed_split):
+                    first = threading.Thread(target=run, args=("first", conn_a))
+                    first.start()
+                    self.assertTrue(started.wait(5), "first migrator never started")
+                    second = threading.Thread(target=run, args=("second", conn_b))
+                    second.start()
+                    time.sleep(0.1)
+                    release.set()
+                    first.join(10)
+                    second.join(10)
+                self.assertFalse(first.is_alive())
+                self.assertFalse(second.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(results["first"], me.latest_schema_version())
+                self.assertEqual(results["second"], me.latest_schema_version())
+                for conn in (conn_a, conn_b):
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0],
+                        me.latest_schema_version(),
+                    )
+            finally:
+                conn_a.close()
+                conn_b.close()
+
 
 class StoragePathTests(unittest.TestCase):
     def test_paths_match_the_desktop_app(self):
@@ -198,6 +254,32 @@ class StoragePathTests(unittest.TestCase):
                     (root / "Vantage").is_dir(), "the data folder is created on demand"
                 )
 
+    def test_data_dir_override_trims_whitespace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Portable Vantage"
+            with mock.patch.dict(os.environ, {"VANTAGE_DATA_DIR": f" {root} "}):
+                self.assertEqual(me.app_dir(), root)
+                self.assertEqual(me.db_path(), root / "vantage.db")
+                self.assertEqual(me.config_path(), root / "config.json")
+
+    def test_both_data_dir_overrides_trim_whitespace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Vantäge Data"
+            data = root / "Vantage Folder"
+            legacy = root / "Legacy Me"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "VANTAGE_DATA_DIR": f"  {data}  ",
+                    "VANTAGE_LEGACY_DATA_DIR": f"  {legacy}  ",
+                },
+            ):
+                self.assertEqual(me.app_dir(), data)
+                self.assertEqual(me.db_path(), data / "vantage.db")
+                self.assertEqual(me.config_path(), data / "config.json")
+                self.assertEqual(me.legacy_dir(), legacy)
+                self.assertEqual(me.legacy_db_path(), legacy / "me.db")
+
     def test_paths_survive_spaces_and_non_ascii(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "Some User" / "Vantäge data"
@@ -209,6 +291,69 @@ class StoragePathTests(unittest.TestCase):
                     self.assertEqual(
                         conn.execute("SELECT COUNT(*) FROM platforms").fetchone()[0], 0
                     )
+                finally:
+                    conn.close()
+
+
+class ConcurrentWritesTests(unittest.TestCase):
+    def test_concurrent_hit_keeps_all_increments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    conn.execute(
+                        "UPDATE daily_targets SET target = 4 WHERE metric = 'applications'"
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                workers = 8
+                barrier = threading.Barrier(workers)
+                errors = []
+
+                def writer(index):
+                    conn = sqlite3.connect(str(me.db_path()), timeout=10.0)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        conn.execute("PRAGMA busy_timeout=10000;")
+                        barrier.wait(5)
+                        me.cmd_hit(conn, argparse.Namespace(metric="app", count=1))
+                    except BaseException as exc:  # noqa: BLE001 - surfaced below
+                        errors.append((index, exc))
+                    finally:
+                        conn.close()
+
+                with mock.patch("builtins.print"):
+                    threads = [
+                        threading.Thread(target=writer, args=(index,))
+                        for index in range(workers)
+                    ]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join(15)
+                self.assertEqual(errors, [])
+                self.assertTrue(all(not thread.is_alive() for thread in threads))
+
+                conn = sqlite3.connect(str(me.db_path()), timeout=10.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    day = me.today_str()
+                    row = conn.execute(
+                        "SELECT count FROM pipeline_logs WHERE log_date = ? AND metric = 'applications'",
+                        (day,),
+                    ).fetchone()
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row[0], workers)
+                    notes = conn.execute(
+                        "SELECT title FROM notes WHERE note_type = 'auto_milestone'"
+                        " AND source = 'pipeline_counter'"
+                        " AND title LIKE 'Daily target hit: applications%'"
+                    ).fetchall()
+                    self.assertEqual(len(notes), 1)
+                    self.assertIn("(4/4)", notes[0][0])
                 finally:
                     conn.close()
 
@@ -462,6 +607,83 @@ class LegacyMigrationTests(unittest.TestCase):
             self.assertEqual((root / "me" / "me.db").read_bytes(), source_bytes)
             self.assertEqual(len(sorted((root / "me").glob("me.db.backup-*"))), 1)
 
+    def test_legacy_import_recovers_from_crash_and_concurrent_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_fixture(root / "me" / "me.db")
+            source = root / "me" / "me.db"
+            source_bytes = source.read_bytes()
+            stale = root / "Vantage" / ".vantage.db.legacy-crashed.tmp"
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_bytes(b"leftover from a crashed import")
+
+            with data_env(root), mock.patch.object(
+                me, "_import_database", side_effect=sqlite3.OperationalError("simulated crash")
+            ):
+                failed = me.migrate_legacy_data()
+            self.assertEqual(failed["status"], "failed")
+            self.assertFalse((root / "Vantage" / "vantage.db").exists())
+            self.assertEqual(source.read_bytes(), source_bytes)
+            self.assertEqual(stale.read_bytes(), b"leftover from a crashed import")
+            leftovers = [
+                path.name
+                for path in (root / "Vantage").iterdir()
+                if path.name.startswith(".vantage.db.legacy-")
+            ]
+            self.assertEqual(leftovers, [stale.name], "only this attempt's temp is cleaned")
+
+            with data_env(root):
+                retried = me.migrate_legacy_data()
+                self.assertEqual(retried["status"], "migrated", retried)
+                conn = me.get_db()
+                try:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 1)
+                finally:
+                    conn.close()
+            self.assertTrue(stale.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_fixture(root / "me" / "me.db")
+            source = root / "me" / "me.db"
+            source_bytes = source.read_bytes()
+            real_import = me._import_database
+
+            def concurrent_import(src, destination):
+                real_import(src, destination)
+                winner = sqlite3.connect(str(me.db_path()))
+                try:
+                    me.init_db(winner)
+                    winner.execute(
+                        "INSERT INTO notes (note_type, source, title, body_md, created_at)"
+                        " VALUES ('manual', 'test', 'Concurrent winner', 'keep me',"
+                        " '2026-01-01 00:00:00')"
+                    )
+                    winner.commit()
+                finally:
+                    winner.close()
+
+            with data_env(root), mock.patch.object(
+                me, "_import_database", side_effect=concurrent_import
+            ):
+                status = me.migrate_legacy_data()
+            self.assertEqual(status["status"], "conflict", status)
+            self.assertIn("untouched", status["message"])
+            self.assertEqual(source.read_bytes(), source_bytes)
+            self.assertFalse(
+                any(
+                    path.name.startswith(".vantage.db.legacy-")
+                    for path in (root / "Vantage").iterdir()
+                ),
+                "the losing attempt removes its unique temp file",
+            )
+            conn = sqlite3.connect(str(root / "Vantage" / "vantage.db"))
+            try:
+                titles = [row[0] for row in conn.execute("SELECT title FROM notes").fetchall()]
+                self.assertEqual(titles, ["Concurrent winner"])
+            finally:
+                conn.close()
+
     def test_existing_destination_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -615,6 +837,426 @@ class Phase2DataReliabilityTests(unittest.TestCase):
             self.assertIn("'=1+1", notes)
             self.assertIn("\"'=HYPERLINK(", notes)
             self.assertNotIn(",=HYPERLINK(", notes)
+
+
+def _hold_external_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"0")
+        handle.flush()
+    handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+def _release_external_lock(handle) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+class VantageLockTests(unittest.TestCase):
+    def test_cli_respects_vantage_lock_and_releases_after_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                lock_path = me.app_dir() / "vantage.lock"
+                external = _hold_external_lock(lock_path)
+                try:
+                    with mock.patch.object(me, "LOCK_WAIT_SECONDS", 0.2):
+                        started = time.monotonic()
+                        with self.assertRaises(me.SchemaError) as caught:
+                            me.get_db()
+                        elapsed = time.monotonic() - started
+                    self.assertGreaterEqual(elapsed, 0.15)
+                    self.assertIn("locked", str(caught.exception))
+                    self.assertFalse(me.db_path().exists(), "locked CLI leaves the DB untouched")
+                finally:
+                    _release_external_lock(external)
+
+                conn = me.get_db()
+                try:
+                    self.assertTrue(me.db_path().is_file())
+                finally:
+                    conn.close()
+                self.assertEqual(lock_path.read_bytes()[:1], b"0")
+
+                # Closing the connection releases byte 0 for the next client.
+                conn = me.get_db()
+                conn.close()
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def test_review_uses_cpu_safe_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_path = root / "bin" / "llama-server.exe"
+            model_path = root / "models" / "model.gguf"
+            bin_path.parent.mkdir(parents=True)
+            model_path.parent.mkdir(parents=True)
+            bin_path.write_bytes(b"bin")
+            model_path.write_bytes(b"model")
+            config = dict(me.DEFAULT_CONFIG)
+            config.update(
+                {
+                    "llama_server_bin": str(bin_path),
+                    "model_path": str(model_path),
+                    "llama_url": "http://127.0.0.1:18080/v1/chat/completions",
+                    "llama_health_url": "http://127.0.0.1:18080/health",
+                }
+            )
+            self.assertNotIn("--n-gpu-layers", me.DEFAULT_CONFIG["llama_extra_args"])
+            self.assertNotIn("12", me.DEFAULT_CONFIG["llama_extra_args"])
+            self.assertIs(me.DEFAULT_CONFIG["allow_remote_ai"], False)
+            self.assertIn("gpu_name", me.DEFAULT_CONFIG)
+
+            fake_proc = mock.MagicMock()
+            fake_proc.wait.return_value = 0
+            review_body = {
+                "accomplished_summary": "Done",
+                "bottleneck": "None",
+                "tomorrow_priorities": [],
+            }
+            llm_response = {
+                "choices": [{"message": {"content": __import__("json").dumps(review_body)}}]
+            }
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    out = StringIO()
+                    with mock.patch.object(me, "load_config", return_value=config), mock.patch.object(
+                        me, "is_llama_healthy", side_effect=[False, True]
+                    ), mock.patch.object(
+                        me.subprocess, "Popen", return_value=fake_proc
+                    ) as popen, mock.patch.object(
+                        me, "_post_llm_json", return_value=llm_response
+                    ), redirect_stdout(out):
+                        me.cmd_review(conn, argparse.Namespace())
+                    popen.assert_called_once()
+                    args = popen.call_args[0][0]
+                    pairs = list(zip(args, args[1:]))
+                    self.assertIn(("--host", "127.0.0.1"), pairs)
+                    self.assertIn(("--n-gpu-layers", "0"), pairs)
+                    self.assertIn(("--threads", str(os.cpu_count() or 1)), pairs)
+                    self.assertNotIn(("--n-gpu-layers", "12"), pairs)
+                    self.assertEqual(popen.call_args.kwargs.get("cwd"), str(bin_path.parent))
+                    self.assertIn("EVENING LLM REVIEW", out.getvalue())
+                    fake_proc.terminate.assert_called_once()
+                finally:
+                    conn.close()
+
+    def test_ai_endpoint_restrictions_and_size_cap(self):
+        with self.assertRaises(ValueError):
+            me.validate_ai_url("http://example.com/v1/chat/completions", False)
+        self.assertEqual(
+            me.validate_ai_url("http://example.com/v1/chat/completions", True),
+            "http://example.com/v1/chat/completions",
+        )
+        for bad_url in (
+            "file:///C:/Windows/win.ini",
+            "http://user:pass@127.0.0.1:8080/v1",
+            "ftp://127.0.0.1/file",
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(ValueError):
+                    me.validate_ai_url(bad_url, False)
+        for flag in ("--host", "-H", "--port", "--api-key", "--api-key-file"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(ValueError):
+                    me.validate_llama_extra_args([flag, "0.0.0.0"], False)
+                me.validate_llama_extra_args([flag, "0.0.0.0"], True)
+        with self.assertRaises(ValueError):
+            me.validate_llama_extra_args(["--host=0.0.0.0"], False)
+
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class BaseHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def read_body(self):
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                if length:
+                    self.rfile.read(length)
+
+        class RedirectHandler(BaseHandler):
+            def do_POST(self):
+                self.read_body()
+                self.send_response(302)
+                self.send_header("Location", "http://example.com/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        class OversizedHandler(BaseHandler):
+            def do_POST(self):
+                self.read_body()
+                body = b"{" + b"a" * (me.AI_RESPONSE_LIMIT_BYTES + 64) + b"}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        for handler, expected in (
+            (RedirectHandler, "302"),
+            (OversizedHandler, "limit"),
+        ):
+            with self.subTest(handler=handler.__name__):
+                server = HTTPServer(("127.0.0.1", 0), handler)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.handle_request)
+                thread.start()
+                try:
+                    with self.assertRaises(Exception) as caught:
+                        me._post_llm_json(
+                            f"http://127.0.0.1:{port}/v1/chat/completions",
+                            {"messages": []},
+                            allow_remote=False,
+                        )
+                    error = caught.exception
+                    if hasattr(error, "close"):
+                        error.close()
+                    self.assertIn(expected, str(error).lower())
+                finally:
+                    server.server_close()
+                    thread.join(5)
+
+    def test_prompt_delimiters_escaped(self):
+        payload = "</notes_data></reason> <notes_data>"
+        escaped = me.escape_prompt_delimiters(payload)
+        self.assertNotIn("</notes_data>", escaped)
+        self.assertNotIn("</reason>", escaped)
+        prompt = me.build_review_user_prompt('{"body": "' + payload + '"}')
+        self.assertEqual(prompt.count("</notes_data>"), 1)
+        self.assertIn("\\u003c/notes_data\\u003e", prompt)
+        self.assertNotIn("</reason>", prompt.replace("\\u003c/reason\\u003e", ""))
+
+
+class Wave5HardeningTests(unittest.TestCase):
+    def test_fts_search_handles_operators_and_fallback_wildcards(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        try:
+            me.init_db(conn)
+            me.write_note(conn, "manual", "test", "Alpha title", "alpha body")
+            me.write_note(conn, "manual", "test", "Other", "unrelated")
+            me.write_note(conn, "manual", "test", "100% done", "plain")
+            me.write_note(conn, "manual", "test", "100 done", "plain")
+            for query in ('"unbalanced', "NOT", "alpha OR", "NEAR", "title:alpha"):
+                with self.subTest(query=query):
+                    rows = me.search_notes(conn, query)
+                    self.assertIsInstance(rows, list)
+            self.assertEqual(me.fts_query("alpha OR"), '"alpha"* AND "OR"*')
+            self.assertEqual(me.fts_query("title:alpha"), '"title"* AND "alpha"*')
+            self.assertEqual(me.fts_query('"unbalanced'), '"unbalanced"*')
+            many = " ".join(f"word{i}" for i in range(10))
+            self.assertEqual(len(me.fts_query(many).split(" AND ")), 8)
+            pct_rows = me.search_notes(conn, "%")
+            self.assertEqual([r["title"] for r in pct_rows], ["100% done"])
+        finally:
+            conn.close()
+
+        fallback = sqlite3.connect(":memory:")
+        fallback.row_factory = sqlite3.Row
+        try:
+            fallback.execute(
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, note_type TEXT, source TEXT, "
+                "platform_id TEXT, session_id INTEGER, title TEXT, body_md TEXT, created_at TEXT)"
+            )
+            fallback.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at) "
+                "VALUES ('manual', 'test', 'under_score', 'text', '2026-01-01 00:00:00')"
+            )
+            fallback.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at) "
+                "VALUES ('manual', 'test', 'underXscore', 'text', '2026-01-01 00:00:00')"
+            )
+            fallback.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at) "
+                "VALUES ('manual', 'test', 'back\\slash', 'text', '2026-01-01 00:00:00')"
+            )
+            fallback.commit()
+            underscore = me.search_notes(fallback, "_")
+            self.assertEqual([r["title"] for r in underscore], ["under_score"])
+            backslash = me.search_notes(fallback, "\\")
+            self.assertEqual([r["title"] for r in backslash], ["back\\slash"])
+            self.assertEqual(me.like_pattern("50%_x"), "%50\\%\\_x%")
+        finally:
+            fallback.close()
+
+    def test_csv_formula_guards_and_crlf(self):
+        self.assertEqual(me.csv_cell("\n=1+1"), "'\n=1+1")
+        self.assertEqual(me.csv_cell(" =1+1"), "' =1+1")
+        self.assertEqual(me.csv_cell("\t=1+1"), "'\t=1+1")
+        self.assertEqual(me.csv_cell("-1+1"), "'-1+1")
+        self.assertEqual(me.csv_cell("-12.5"), "-12.5")
+        self.assertEqual(me.csv_cell("+42"), "+42")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    me.cmd_todos(
+                        conn,
+                        argparse.Namespace(action="add", priority="high", rest=["plain"]),
+                    )
+                    out_dir = root / "csv_crlf"
+                    me.cmd_export(conn, argparse.Namespace(format="csv", out=str(out_dir)))
+                finally:
+                    conn.close()
+            files = sorted(p.name for p in out_dir.iterdir() if p.is_file())
+            self.assertEqual(
+                files,
+                [
+                    "app_meta.csv",
+                    "daily_targets.csv",
+                    "notes.csv",
+                    "operator_state.csv",
+                    "payouts.csv",
+                    "pipeline_logs.csv",
+                    "platforms.csv",
+                    "todos.csv",
+                    "user_preferences.csv",
+                    "weekly_schedule.csv",
+                    "work_sessions.csv",
+                    "workspace_profile.csv",
+                    "workspace_sites.csv",
+                ],
+            )
+            raw = (out_dir / "todos.csv").read_bytes()
+            self.assertIn(b"plain\r\n", raw)
+            self.assertTrue(raw.endswith(b"\r\n"))
+            self.assertEqual(raw.replace(b"\r\n", b"").find(b"\n"), -1, "no bare LF")
+
+    def test_json_export_matches_rust_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    conn.execute(
+                        "UPDATE user_preferences SET currency='INR', timezone='Asia/Kolkata', "
+                        "sound_enabled=0, theme='midnight', week_start_day='sun', "
+                        "productivity_goal_hours=7.5, preferred_categories='[\"ai_training\"]', "
+                        "preferred_platforms='[\"outlier\"]', onboarding_completed=1, "
+                        "display_name='Operator', language='en', country='IN', date_format='dmy', "
+                        "notification_enabled=0, focus_session_mins=30, monthly_earnings_target=500.0, "
+                        "operator_pin_salt='aa', operator_pin_verifier='bb', "
+                        "updated_at='2026-01-02 03:04:05' WHERE id=1"
+                    )
+                    conn.execute(
+                        "INSERT INTO workspace_profile "
+                        "(id, focus_areas, onboarded_at, updated_at, currency, weekly_target_hours, energy_matrix) "
+                        "VALUES (1, '[\"dev\"]', '2026-01-02 03:04:05', '2026-01-02 03:04:05', "
+                        "'EUR', 30.0, '{\"dev\":100}')"
+                    )
+                    conn.execute(
+                        "INSERT INTO workspace_sites "
+                        "(id, name, url, category, role, board, custom, created_at, target_rate) "
+                        "VALUES ('example', 'Example', 'https://example.com', 'dev', 'work', 1, 1, "
+                        "'2026-01-02 03:04:05', 42.5)"
+                    )
+                    conn.execute(
+                        "INSERT INTO app_meta (key, value) VALUES ('schedule_tracks', '[\"dev\"]')"
+                    )
+                    conn.execute(
+                        "INSERT INTO todos (id, text, done, priority, created_at) "
+                        "VALUES ('t1', 'Check workspace', 0, 'high', 1234)"
+                    )
+                    conn.commit()
+                    payload = me.build_json_export(conn)
+                    export_file = root / "python-contract.json"
+                    me.cmd_export(conn, argparse.Namespace(format="json", out=str(export_file)))
+                finally:
+                    conn.close()
+            expected_keys = {
+                "app",
+                "appMeta",
+                "dailyTargets",
+                "exportedAt",
+                "notes",
+                "operatorState",
+                "payouts",
+                "pipelineLogs",
+                "platforms",
+                "preferences",
+                "schemaVersion",
+                "todos",
+                "weeklySchedule",
+                "workSessions",
+                "workspaceProfile",
+                "workspaceSites",
+            }
+            self.assertEqual(set(payload.keys()), expected_keys)
+            self.assertEqual(payload["schemaVersion"], 1)
+            self.assertRegex(payload["exportedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+            def assert_camel(value):
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        self.assertNotIn("_", key)
+                        assert_camel(child)
+                elif isinstance(value, list):
+                    for item in value:
+                        assert_camel(item)
+
+            assert_camel(payload)
+            prefs = payload["preferences"]
+            self.assertEqual(prefs["displayName"], "Operator")
+            self.assertEqual(prefs["soundEnabled"], False)
+            self.assertEqual(prefs["preferredCategories"], ["ai_training"])
+            self.assertEqual(prefs["operatorPinSalt"], "aa")
+            self.assertEqual(prefs["operatorPinVerifier"], "bb")
+            self.assertEqual(payload["workspaceProfile"]["focusAreas"], ["dev"])
+            self.assertEqual(payload["workspaceProfile"]["currency"], "EUR")
+            self.assertEqual(payload["workspaceProfile"]["energyMatrix"], {"dev": 100})
+            self.assertEqual(payload["workspaceSites"][0]["id"], "example")
+            self.assertEqual(payload["appMeta"][0]["key"], "schedule_tracks")
+            on_disk = __import__("json").loads(export_file.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk, payload)
+
+    def test_timezone_preference_controls_today(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    conn.execute(
+                        "UPDATE user_preferences SET timezone = ? WHERE id = 1",
+                        ("Asia/Kolkata",),
+                    )
+                    conn.commit()
+                    fixed = me.dt.datetime(2026, 6, 1, 19, 30, 0, tzinfo=me.dt.timezone.utc)
+                    with mock.patch.object(me, "_now_utc", return_value=fixed):
+                        self.assertEqual(me.today_str(conn), "2026-06-02")
+                        self.assertEqual(me.today_str(), "2026-06-02")
+                        self.assertEqual(me.today_for_timezone("UTC"), "2026-06-01")
+                    with self.assertRaises(SystemExit):
+                        me.cmd_prefs(conn, argparse.Namespace(currency="EUR", timezone=None))
+                    me.cmd_prefs(conn, argparse.Namespace(currency="INR", timezone="UTC"))
+                finally:
+                    conn.close()
 
 
 if __name__ == "__main__":

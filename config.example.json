@@ -7,5 +7,7 @@
     "--ctx-size",
     "4096"
   ],
-  "git_repos": []
+  "git_repos": [],
+  "gpu_name": "",
+  "allow_remote_ai": false
 }

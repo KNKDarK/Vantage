@@ -283,6 +283,16 @@ export default function DataVaultModal({
                 <p className="mt-2 border border-white/10 bg-black/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
                   {gpu.note}
                 </p>
+                <div className="mt-2 grid gap-1 border-t border-white/10 pt-2 font-mono text-[10px] text-slate-400">
+                  <div>
+                    <span className="text-slate-500">LLAMA-SERVER: </span>
+                    <span className="break-all text-slate-200">{gpu.serverPath ?? "not set"}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">MODEL: </span>
+                    <span className="break-all text-slate-200">{gpu.modelPath ?? "not set"}</span>
+                  </div>
+                </div>
               </>
             ) : (
               <p className="font-mono text-[11px] text-slate-400">

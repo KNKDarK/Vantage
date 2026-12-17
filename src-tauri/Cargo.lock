@@ -4327,6 +4327,7 @@ dependencies = [
 name = "vantage"
 version = "0.2.1"
 dependencies = [
+ "jiff 0.2.46",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

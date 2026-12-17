@@ -8,13 +8,19 @@
 use rusqlite::backup::Backup;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_DIR_NAME: &str = "Vantage";
 pub const DB_FILE: &str = "vantage.db";
 pub const CONFIG_FILE: &str = "config.json";
+pub const LOCK_FILE: &str = "vantage.lock";
+pub const LOCALSTORAGE_MARKER_FILE: &str = "localstorage.migrated";
+pub const LOCK_WAIT: Duration = Duration::from_secs(5);
 pub const LEGACY_DIR_NAME: &str = "me";
 pub const LEGACY_DB_FILE: &str = "me.db";
 
@@ -174,44 +180,68 @@ pub fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
 /// Databases without a history table are recognised first: an empty file is a
 /// fresh install, the legacy personal schema is baselined at the version it
 /// already satisfies, and anything else is refused untouched.
+fn applied_versions(conn: &Connection) -> Result<HashSet<i64>, String> {
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_migrations")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<HashSet<i64>>>()
+        .map_err(|e| e.to_string())
+}
+
 pub fn migrate(conn: &Connection) -> Result<i64, String> {
-    let tables = user_tables(conn).map_err(|e| e.to_string())?;
+    loop {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("begin migration transaction: {e}"))?;
+        let step = (|| -> Result<Option<i64>, String> {
+            conn.execute_batch(HISTORY_DDL).map_err(|e| e.to_string())?;
+            let tables = user_tables(conn).map_err(|e| e.to_string())?;
+            let mut applied = applied_versions(conn)?;
 
-    conn.execute_batch(HISTORY_DDL).map_err(|e| e.to_string())?;
+            // Re-read the schema and history inside the write lock. A second
+            // runtime may have migrated while this one waited for BEGIN IMMEDIATE.
+            if applied.is_empty() {
+                let has_existing = tables.iter().any(|table| table != "schema_migrations");
+                if has_existing {
+                    let baseline = legacy_baseline(conn)?;
+                    record_baseline_in_tx(conn, baseline)?;
+                    applied = (1..=baseline).collect();
+                }
+            }
 
-    let mut applied: HashSet<i64> = {
-        let mut stmt = conn
-            .prepare("SELECT version FROM schema_migrations")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, i64>(0))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<HashSet<i64>>>()
-            .map_err(|e| e.to_string())?
-    };
+            if let Some(migration) = MIGRATIONS
+                .iter()
+                .find(|migration| !applied.contains(&migration.version))
+            {
+                apply_migration_in_tx(conn, migration)?;
+                return Ok(None);
+            }
+            let version = schema_version(conn).map_err(|e| e.to_string())?;
+            Ok(Some(version))
+        })();
 
-    // No recorded migration (a fresh file, or an interrupted first attempt)
-    // means the schema has to be recognised instead of replayed blindly.
-    if applied.is_empty() {
-        let existing: HashSet<&String> = tables
-            .iter()
-            .filter(|t| *t != "schema_migrations")
-            .collect();
-        if !existing.is_empty() {
-            let baseline = legacy_baseline(conn)?;
-            record_baseline(conn, baseline)?;
-            applied = (1..=baseline).collect();
+        match step {
+            Ok(None) => {
+                if let Err(error) = conn.execute_batch("COMMIT;") {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(format!("commit migration: {error}"));
+                }
+            }
+            Ok(Some(version)) => {
+                if let Err(error) = conn.execute_batch("COMMIT;") {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(format!("commit migration: {error}"));
+                }
+                return Ok(version);
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(error);
+            }
         }
     }
-
-    for migration in MIGRATIONS {
-        if applied.contains(&migration.version) {
-            continue;
-        }
-        apply_migration(conn, migration)?;
-    }
-
-    schema_version(conn).map_err(|e| e.to_string())
 }
 
 /// Which of the embedded migrations the legacy personal schema already satisfies.
@@ -233,51 +263,29 @@ fn legacy_baseline(conn: &Connection) -> Result<i64, String> {
     Ok(if has_blocker { 2 } else { 1 })
 }
 
-fn record_baseline(conn: &Connection, baseline: i64) -> Result<(), String> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| format!("begin baseline: {e}"))?;
-    let result = (|| -> rusqlite::Result<()> {
-        for migration in MIGRATIONS.iter().filter(|m| m.version <= baseline) {
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-                 VALUES (?1, ?2, datetime('now'))",
-                params![migration.version, migration.name],
-            )?;
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| format!("commit baseline: {e}")),
-        Err(error) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(format!("baseline existing database failed: {error}"))
-        }
-    }
-}
-
-fn apply_migration(conn: &Connection, migration: &Migration) -> Result<(), String> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| format!("begin migration {}: {e}", migration.name))?;
-    let result = (|| -> rusqlite::Result<()> {
-        conn.execute_batch(migration.sql)?;
+fn record_baseline_in_tx(conn: &Connection, baseline: i64) -> Result<(), String> {
+    for migration in MIGRATIONS.iter().filter(|m| m.version <= baseline) {
         conn.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at)
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
              VALUES (?1, ?2, datetime('now'))",
             params![migration.version, migration.name],
-        )?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| format!("commit migration {}: {e}", migration.name)),
-        Err(error) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(format!("migration {} failed: {error}", migration.name))
-        }
+        )
+        .map_err(|e| format!("baseline existing database failed: {e}"))?;
     }
+    Ok(())
+}
+
+fn apply_migration_in_tx(conn: &Connection, migration: &Migration) -> Result<(), String> {
+    conn.execute_batch(migration.sql)
+        .and_then(|_| {
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (?1, ?2, datetime('now'))",
+                params![migration.version, migration.name],
+            )
+        })
+        .map_err(|e| format!("migration {} failed: {e}", migration.name))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +308,7 @@ pub fn initialize(db_path: &Path) -> Result<InitReport, String> {
             )
         })?;
     }
+    recover_interrupted_restore(db_path)?;
     let conn = open(db_path).map_err(|e| describe_db_error(db_path, "open", &e.to_string()))?;
     let version = migrate(&conn).map_err(|e| describe_db_error(db_path, "initialise", &e))?;
     drop(conn);
@@ -359,44 +368,129 @@ impl LegacyReport {
     }
 }
 
+fn existing_legacy_report(dest: &Path, source: &Path) -> LegacyReport {
+    if !source.exists() {
+        return LegacyReport::new(LegacyOutcome::NotNeeded, None);
+    }
+    match legacy_import_source(dest) {
+        Some(origin) if same_file(&origin, source) => LegacyReport::new(
+            LegacyOutcome::AlreadyImported,
+            Some(format!(
+                "Existing data from {} is already in use.",
+                source.display()
+            )),
+        ),
+        _ => LegacyReport::new(
+            LegacyOutcome::Conflict,
+            Some(format!(
+                "Both {} and {} exist. Vantage is using {} and left both databases untouched; \
+                 remove or rename one of them if you want a single source of truth.",
+                source.display(),
+                dest.display(),
+                dest.display()
+            )),
+        ),
+    }
+}
+
+fn unique_legacy_temp_path(new_dir: &Path) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    loop {
+        let candidate = new_dir.join(format!(
+            ".{DB_FILE}.legacy-{}-{stamp}-{}.tmp",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+}
+
+fn cleanup_legacy_temp(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = remove_wal_sidecars(path);
+}
+
+#[cfg(windows)]
+fn move_file_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let from_wide: Vec<u16> = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to_wide: Vec<u16> = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn move_file_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    let _ = fs::remove_file(from);
+    Ok(())
+}
+
 /// Copies `legacy_dir/me.db` to `new_dir/vantage.db` exactly once.
 ///
-/// The destination is never overwritten, the source is never deleted, and a
-/// SQLite-aware backup of the source is written next to it first.
+/// The whole check-and-import runs under `vantage.lock`. The live destination
+/// is never overwritten and only this attempt's unique temporary file is
+/// removed on failure. Pass `held` when the caller already owns the lock.
+#[cfg(test)]
 pub fn migrate_legacy(new_dir: &Path, legacy_dir: &Path) -> LegacyReport {
+    migrate_legacy_with_lock(new_dir, legacy_dir, None)
+}
+
+pub fn migrate_legacy_with_lock(
+    new_dir: &Path,
+    legacy_dir: &Path,
+    held: Option<&FileLock>,
+) -> LegacyReport {
+    let owned_lock = if held.is_none() {
+        match acquire_lock(new_dir) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                let source = legacy_dir.join(LEGACY_DB_FILE);
+                return LegacyReport::new(
+                    LegacyOutcome::Failed,
+                    Some(format!(
+                        "Could not lock {} before importing {}: {error}. \
+                         The original database was left untouched.",
+                        new_dir.display(),
+                        source.display()
+                    )),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let _guard = held.or(owned_lock.as_ref());
+
     let dest = new_dir.join(DB_FILE);
     let source = legacy_dir.join(LEGACY_DB_FILE);
-
     if dest.exists() {
-        if !source.exists() {
-            return LegacyReport::new(LegacyOutcome::NotNeeded, None);
-        }
-        return match legacy_import_source(&dest) {
-            Some(origin) if same_file(&origin, &source) => LegacyReport::new(
-                LegacyOutcome::AlreadyImported,
-                Some(format!(
-                    "Existing data from {} is already in use.",
-                    source.display()
-                )),
-            ),
-            _ => LegacyReport::new(
-                LegacyOutcome::Conflict,
-                Some(format!(
-                    "Both {} and {} exist. Vantage is using {} and left both databases untouched; \
-                     remove or rename one of them if you want a single source of truth.",
-                    source.display(),
-                    dest.display(),
-                    dest.display()
-                )),
-            ),
-        };
+        return existing_legacy_report(&dest, &source);
     }
-
     if !source.exists() {
         return LegacyReport::new(LegacyOutcome::NotNeeded, None);
     }
 
     let mut backup: Option<PathBuf> = None;
+    let temp_path = unique_legacy_temp_path(new_dir);
     let outcome = (|| -> Result<(), String> {
         if !source.is_file() {
             return Err(format!("{} is not a readable file", source.display()));
@@ -408,25 +502,38 @@ pub fn migrate_legacy(new_dir: &Path, legacy_dir: &Path) -> LegacyReport {
             )
         })?;
         backup = Some(copy_to_unique_backup(&source)?);
-        import_database(&source, &dest)
+        import_database(&source, &temp_path)?;
+        sync_file(&temp_path)?;
+
+        if dest.exists() {
+            return Err("destination appeared during import".into());
+        }
+        move_file_no_replace(&temp_path, &dest)
+            .map_err(|e| format!("could not move imported database into place: {e}"))?;
+        Ok(())
     })();
 
     match outcome {
-        Ok(()) => LegacyReport::new(
-            LegacyOutcome::Migrated,
-            Some(format!(
-                "Imported existing Vantage data from {} (backup kept at {}).",
-                source.display(),
-                backup
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default()
-            )),
-        ),
+        Ok(()) => {
+            copy_legacy_config(new_dir, legacy_dir);
+            LegacyReport::new(
+                LegacyOutcome::Migrated,
+                Some(format!(
+                    "Imported existing Vantage data from {} (backup kept at {}).",
+                    source.display(),
+                    backup
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default()
+                )),
+            )
+        }
         Err(error) => {
-            // Only remove the copy this call created; the source and its backup stay.
+            cleanup_legacy_temp(&temp_path);
             if dest.exists() {
-                let _ = fs::remove_file(&dest);
+                // Another process created the destination. Preserve it and
+                // report the explicit existing-destination status.
+                return existing_legacy_report(&dest, &source);
             }
             LegacyReport::new(
                 LegacyOutcome::Failed,
@@ -537,6 +644,12 @@ fn import_database(source: &Path, dest: &Path) -> Result<(), String> {
             params![source.display().to_string()],
         )
         .map_err(|e| format!("could not record the import: {e}"))?;
+    checkpoint_truncate(&dest_conn, "imported database")?;
+    let _: String = dest_conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(|e| format!("finalize imported database journal: {e}"))?;
+    drop(dest_conn);
+    remove_wal_sidecars(dest)?;
     Ok(())
 }
 
@@ -607,6 +720,642 @@ fn legacy_import_source(db_path: &Path) -> Option<String> {
     .optional()
     .ok()
     .flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Atomic replace, cross-process lock, and path confinement
+// ---------------------------------------------------------------------------
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+#[repr(C)]
+struct LockOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
+    fn LockFileEx(
+        file: *mut std::ffi::c_void,
+        flags: u32,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        overlapped: *mut LockOverlapped,
+    ) -> i32;
+    fn UnlockFileEx(
+        file: *mut std::ffi::c_void,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        overlapped: *mut LockOverlapped,
+    ) -> i32;
+}
+
+/// Replaces `to` with `from`. On Windows this uses MoveFileExW with
+/// REPLACE_EXISTING | WRITE_THROUGH, so a failed replace never deletes the old
+/// file first. Other platforms rely on atomic rename.
+#[cfg(windows)]
+pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let from_wide: Vec<u16> = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to_wide: Vec<u16> = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// Process-wide exclusive lock on byte 0 of `<data_dir>/vantage.lock`.
+/// Both Rust and Python use exclusive byte-range locks on this byte, so an
+/// active CLI session blocks restore/reset and vice versa.
+pub struct FileLock {
+    file: File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = unlock_file(&self.file);
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_file(file: &File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    let mut overlapped: LockOverlapped = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(windows)]
+fn unlock_file(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut overlapped: LockOverlapped = unsafe { std::mem::zeroed() };
+    let ok = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn try_lock_file(file: &File) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let result = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(11)
+        || error.raw_os_error() == Some(35)
+    {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(unix)]
+fn unlock_file(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_UN: i32 = 8;
+    let result = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<File, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("open lock file {}: {e}", path.display()))?;
+    if file
+        .metadata()
+        .map_err(|e| format!("read lock file {}: {e}", path.display()))?
+        .len()
+        == 0
+    {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek lock file {}: {e}", path.display()))?;
+        file.write_all(b"0")
+            .map_err(|e| format!("write lock file {}: {e}", path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("sync lock file {}: {e}", path.display()))?;
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek lock file {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+pub fn acquire_lock_at(lock_path: &Path) -> Result<FileLock, String> {
+    let file = open_lock_file(lock_path)?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match try_lock_file(&file) {
+            Ok(true) => return Ok(FileLock { file }),
+            Ok(false) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Vantage data folder is busy ({} is locked by another process). Close the CLI or other Vantage window and retry.",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                return Err(format!("could not lock {}: {error}", lock_path.display()));
+            }
+        }
+    }
+}
+
+pub fn acquire_lock(data_dir: &Path) -> Result<FileLock, String> {
+    acquire_lock_at(&data_dir.join(LOCK_FILE))
+}
+
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_protected_name(path: &Path) -> Result<(), String> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(format!("Invalid destination file name: {}", path.display()));
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == DB_FILE
+        || lower == CONFIG_FILE
+        || lower.ends_with("-wal")
+        || lower.ends_with("-shm")
+        || lower.ends_with("-journal")
+    {
+        return Err(format!(
+            "Refusing to write to protected Vantage file: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_target_parent(candidate: &Path) -> Result<(PathBuf, OsString), String> {
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve current folder: {e}"))?
+            .join(candidate)
+    };
+    let file_name = absolute
+        .file_name()
+        .ok_or_else(|| format!("Invalid destination path: {}", candidate.display()))?
+        .to_os_string();
+    let parent = absolute
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent.exists() {
+        let resolved =
+            fs::canonicalize(parent).map_err(|e| format!("resolve {}: {e}", parent.display()))?;
+        return Ok((resolved, file_name));
+    }
+
+    let mut existing = parent.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(format!("Invalid destination path: {}", candidate.display()));
+        };
+        tail.push(name.to_os_string());
+        let Some(next) = existing.parent() else {
+            return Err(format!("Invalid destination path: {}", candidate.display()));
+        };
+        existing = if next.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            next.to_path_buf()
+        };
+    }
+    let mut resolved =
+        fs::canonicalize(&existing).map_err(|e| format!("resolve {}: {e}", existing.display()))?;
+    for part in tail.iter().rev() {
+        let text = part.to_string_lossy();
+        if text == "." || text == ".." {
+            return Err(format!("Invalid destination path: {}", candidate.display()));
+        }
+        resolved.push(part);
+    }
+    Ok((resolved, file_name))
+}
+
+fn ensure_allowed_dir(data_dir: &Path, folder: &str) -> Result<PathBuf, String> {
+    let dir = data_dir.join(folder);
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let meta = fs::symlink_metadata(&dir).map_err(|e| format!("inspect {}: {e}", dir.display()))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Err(format!("{} must be a regular directory.", dir.display()));
+    }
+    fs::canonicalize(&dir).map_err(|e| format!("resolve {}: {e}", dir.display()))
+}
+
+fn ensure_confined_parent(root: &Path, parent: &Path) -> Result<PathBuf, String> {
+    if !parent.starts_with(root) {
+        return Err(format!(
+            "Destination is outside the allowed folder {}.",
+            root.display()
+        ));
+    }
+    fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let resolved =
+        fs::canonicalize(parent).map_err(|e| format!("resolve {}: {e}", parent.display()))?;
+    if !resolved.starts_with(root) {
+        return Err(format!(
+            "Destination is outside the allowed folder {}.",
+            root.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Resolves a caller-supplied file path under `<data_dir>/<folder>` and rejects
+/// outside paths, protected names, bad extensions, and symlinks/reparse points.
+pub fn confine_file_destination(
+    data_dir: &Path,
+    folder: &str,
+    candidate: &Path,
+    allowed_extensions: &[&str],
+) -> Result<PathBuf, String> {
+    let root = ensure_allowed_dir(data_dir, folder)?;
+    let (raw_parent, file_name) = resolve_target_parent(candidate)?;
+    let name_path = Path::new(&file_name);
+    reject_protected_name(name_path)?;
+    let extension = name_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !allowed_extensions
+        .iter()
+        .any(|allowed| extension == allowed.to_ascii_lowercase())
+    {
+        return Err(format!(
+            "Destination {} must use an allowed extension (.{}).",
+            candidate.display(),
+            allowed_extensions.join(", .")
+        ));
+    }
+    let parent = ensure_confined_parent(&root, &raw_parent)?;
+    let target = parent.join(&file_name);
+    if target == root || !target.starts_with(&root) {
+        return Err(format!(
+            "Destination is outside the allowed folder {}.",
+            root.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "Refusing to write through a symlink or reparse point: {}",
+                target.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!("Destination is a directory: {}", target.display()));
+        }
+        let resolved =
+            fs::canonicalize(&target).map_err(|e| format!("resolve {}: {e}", target.display()))?;
+        if resolved == root || !resolved.starts_with(&root) {
+            return Err(format!(
+                "Destination is outside the allowed folder {}.",
+                root.display()
+            ));
+        }
+    }
+    Ok(target)
+}
+
+/// Resolves a caller-supplied CSV export folder under `<data_dir>/exports`.
+/// The folder may have no extension (the default name) or a `.csv` extension.
+pub fn confine_csv_directory(data_dir: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    let root = ensure_allowed_dir(data_dir, "exports")?;
+    let (raw_parent, file_name) = resolve_target_parent(candidate)?;
+    let name_path = Path::new(&file_name);
+    reject_protected_name(name_path)?;
+    if let Some(ext) = name_path.extension() {
+        if !ext.to_string_lossy().eq_ignore_ascii_case("csv") {
+            return Err(format!(
+                "CSV export folder {} must use no extension or a .csv extension.",
+                candidate.display()
+            ));
+        }
+    }
+    let parent = ensure_confined_parent(&root, &raw_parent)?;
+    let target = parent.join(&file_name);
+    if target == root || !target.starts_with(&root) {
+        return Err(format!(
+            "Destination is outside the allowed folder {}.",
+            root.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "Refusing to write through a symlink or reparse point: {}",
+                target.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Destination is not a directory: {}",
+                target.display()
+            ));
+        }
+        let resolved =
+            fs::canonicalize(&target).map_err(|e| format!("resolve {}: {e}", target.display()))?;
+        if resolved == root || !resolved.starts_with(&root) {
+            return Err(format!(
+                "Destination is outside the allowed folder {}.",
+                root.display()
+            ));
+        }
+        return Ok(resolved);
+    }
+    fs::create_dir(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
+    let resolved =
+        fs::canonicalize(&target).map_err(|e| format!("resolve {}: {e}", target.display()))?;
+    if resolved == root || !resolved.starts_with(&root) {
+        let _ = fs::remove_dir(&target);
+        return Err(format!(
+            "Destination is outside the allowed folder {}.",
+            root.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn sync_file(path: &Path) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {} for sync: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("sync {}: {e}", path.display()))
+}
+
+fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+fn restore_tmp_path(db_path: &Path) -> PathBuf {
+    sibling_path(db_path, ".restore-tmp")
+}
+
+fn restore_old_path(db_path: &Path) -> PathBuf {
+    sibling_path(db_path, ".restore-old")
+}
+
+fn restore_new_path(db_path: &Path) -> PathBuf {
+    sibling_path(db_path, ".restore-new")
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove {}: {error}", path.display())),
+    }
+}
+
+fn remove_wal_sidecars(db_path: &Path) -> Result<(), String> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        remove_file_if_exists(&sibling_path(db_path, suffix))?;
+    }
+    Ok(())
+}
+
+fn checkpoint_truncate(conn: &Connection, label: &str) -> Result<(), String> {
+    let (busy, _log, _checkpointed): (i32, i32, i32) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("checkpoint {label}: {e}"))?;
+    if busy != 0 {
+        return Err(format!(
+            "Could not checkpoint {label}: database is busy (code {busy}). Close other writers and retry."
+        ));
+    }
+    Ok(())
+}
+
+fn unique_temp_sibling(path: &Path, label: &str) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    parent.join(format!(
+        ".{name}.{label}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Copies the checkpointed live database to `.restore-old`, then atomically
+/// replaces it with the validated staging file. Any failure before replace
+/// leaves the live database intact.
+fn commit_staged_database(db_path: &Path, staging: &Path) -> Result<(), String> {
+    if db_path.is_file() {
+        let live = Connection::open(db_path)
+            .map_err(|e| format!("open live database for checkpoint: {e}"))?;
+        live.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| format!("set live busy timeout: {e}"))?;
+        checkpoint_truncate(&live, "live database")?;
+        drop(live);
+        remove_wal_sidecars(db_path)?;
+    }
+
+    let old_path = restore_old_path(db_path);
+    remove_file_if_exists(&old_path)?;
+    remove_wal_sidecars(&old_path)?;
+    if db_path.is_file() {
+        fs::copy(db_path, &old_path)
+            .map_err(|e| format!("save recovery copy {}: {e}", old_path.display()))?;
+        sync_file(&old_path)?;
+    }
+
+    // A restored or reset database must never accept the old webview
+    // localStorage migration again.
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    remove_file_if_exists(&data_dir.join(LOCALSTORAGE_MARKER_FILE))?;
+
+    if let Err(error) = replace_file(staging, db_path) {
+        let _ = fs::remove_file(staging);
+        return Err(format!("could not replace database file: {error}"));
+    }
+    let _ = fs::remove_file(&old_path);
+    let _ = remove_wal_sidecars(&old_path);
+    Ok(())
+}
+
+/// Recovers from an interrupted restore or reset before startup migrates or
+/// imports legacy data. If the live file is missing and `.restore-old` exists,
+/// the old database is restored instead of initializing an empty database.
+pub fn recover_interrupted_restore(db_path: &Path) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let old_path = restore_old_path(db_path);
+    let new_path = restore_new_path(db_path);
+    let tmp_path = restore_tmp_path(db_path);
+
+    if db_path.is_file() {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = remove_wal_sidecars(&tmp_path);
+        let _ = fs::remove_file(&new_path);
+        let _ = remove_wal_sidecars(&new_path);
+        let _ = fs::remove_file(&old_path);
+        let _ = remove_wal_sidecars(&old_path);
+        return Ok(());
+    }
+    if db_path.exists() {
+        return Err(format!(
+            "Database path is not a file: {}",
+            db_path.display()
+        ));
+    }
+
+    for (candidate, is_old) in [(&old_path, true), (&new_path, false), (&tmp_path, false)] {
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    if is_old {
+                        return Err(format!(
+                            "Cannot recover interrupted restore: {} is not a regular file.",
+                            candidate.display()
+                        ));
+                    }
+                    let _ = fs::remove_file(candidate);
+                    let _ = remove_wal_sidecars(candidate);
+                    continue;
+                }
+                match validate_database(candidate) {
+                    Ok(report) if report.valid => {
+                        replace_file(candidate, db_path).map_err(|e| {
+                            format!("could not recover {}: {e}", candidate.display())
+                        })?;
+                        let _ = remove_wal_sidecars(candidate);
+                        for leftover in [&old_path, &new_path, &tmp_path] {
+                            if leftover != candidate {
+                                let _ = fs::remove_file(leftover);
+                                let _ = remove_wal_sidecars(leftover);
+                            }
+                        }
+                        let _ = remove_wal_sidecars(db_path);
+                        if let Some(parent) = db_path.parent() {
+                            let _ = fs::remove_file(parent.join(LOCALSTORAGE_MARKER_FILE));
+                        }
+                        return Ok(());
+                    }
+                    _ => {
+                        if is_old {
+                            return Err(format!(
+                                "Could not recover interrupted restore: {} failed validation.",
+                                candidate.display()
+                            ));
+                        }
+                        let _ = fs::remove_file(candidate);
+                        let _ = remove_wal_sidecars(candidate);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("inspect {}: {error}", candidate.display()));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(&new_path);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -762,7 +1511,8 @@ fn timestamped_backup_file(dir: &Path, prefix: &str) -> PathBuf {
 }
 
 /// Creates a WAL-safe online backup of `db_path`, validates the resulting file,
-/// and returns its metadata.
+/// and returns its metadata. The destination is confined to
+/// `<data_dir>/backups/` with a `.db` or `.sqlite` extension.
 pub fn create_backup(db_path: &Path, dest: Option<&Path>) -> Result<BackupReport, String> {
     if !db_path.is_file() {
         return Err(format!(
@@ -770,56 +1520,91 @@ pub fn create_backup(db_path: &Path, dest: Option<&Path>) -> Result<BackupReport
             db_path.display()
         ));
     }
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let _lock = acquire_lock(data_dir)?;
+    create_backup_locked(db_path, dest)
+}
+
+/// Creates a validated backup while the caller already holds `vantage.lock`.
+/// Never acquire the lock again here: Windows file locks are not re-entrant.
+pub fn create_backup_locked(db_path: &Path, dest: Option<&Path>) -> Result<BackupReport, String> {
+    if !db_path.is_file() {
+        return Err(format!(
+            "Database file does not exist: {}",
+            db_path.display()
+        ));
+    }
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     let target = match dest {
-        Some(p) => p.to_path_buf(),
+        Some(path) => confine_file_destination(data_dir, "backups", path, &["db", "sqlite"])?,
         None => {
-            let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
-            let dir = backups_dir(data_dir);
-            fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            let dir = ensure_allowed_dir(data_dir, "backups")?;
             timestamped_backup_file(&dir, "vantage-backup")
         }
     };
+    create_backup_to(db_path, &target)
+}
+
+/// Creates a validated safety backup under `<data_dir>/backups/` with the
+/// given prefix. The caller must hold `vantage.lock`.
+pub fn create_safety_backup_locked(db_path: &Path, prefix: &str) -> Result<BackupReport, String> {
+    if !db_path.is_file() {
+        return Err(format!(
+            "Database file does not exist: {}",
+            db_path.display()
+        ));
+    }
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = ensure_allowed_dir(data_dir, "backups")?;
+    let target = timestamped_backup_file(&dir, prefix);
+    create_backup_to(db_path, &target)
+}
+
+fn create_backup_to(db_path: &Path, target: &Path) -> Result<BackupReport, String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
+    let staging = unique_temp_sibling(target, "backup");
+    let result = (|| -> Result<ValidationReport, String> {
+        let src_conn = open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+        let src_counts = table_counts(&src_conn)?;
+        copy_database(&src_conn, &staging)?;
+        drop(src_conn);
 
-    let src_conn = open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
-    let src_counts = table_counts(&src_conn)?;
-    if let Err(err) = copy_database(&src_conn, &target) {
-        let _ = fs::remove_file(&target);
-        return Err(err);
-    }
-    drop(src_conn);
-
-    // Validate the newly written backup before reporting success.
-    let validation = match validate_database(&target) {
-        Ok(report) if report.valid => report,
-        Ok(report) => {
-            let _ = fs::remove_file(&target);
-            return Err(format!("Backup validation failed: {}", report.message));
+        let validation = validate_database(&staging)
+            .map_err(|err| format!("Backup validation failed: {err}"))?;
+        if !validation.valid {
+            return Err(format!("Backup validation failed: {}", validation.message));
         }
-        Err(err) => {
-            let _ = fs::remove_file(&target);
-            return Err(format!("Backup validation failed: {err}"));
+        let dst_conn = Connection::open_with_flags(&staging, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("verify backup counts: {e}"))?;
+        let dst_counts = table_counts(&dst_conn)?;
+        drop(dst_conn);
+        if dst_counts != src_counts {
+            return Err("Backup verification failed: row counts do not match source".into());
         }
-    };
+        sync_file(&staging)?;
+        replace_file(&staging, target)
+            .map_err(|e| format!("move backup into place {}: {e}", target.display()))?;
+        Ok(validation)
+    })();
 
-    let dst_conn = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("verify backup counts: {e}"))?;
-    let dst_counts = table_counts(&dst_conn)?;
-    drop(dst_conn);
-    if dst_counts != src_counts {
-        let _ = fs::remove_file(&target);
-        return Err("Backup verification failed: row counts do not match source".into());
+    match result {
+        Ok(validation) => {
+            let size_bytes = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+            Ok(BackupReport {
+                path: target.display().to_string(),
+                size_bytes,
+                schema_version: validation.schema_version,
+                table_counts: validation.table_counts,
+            })
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&staging);
+            let _ = remove_wal_sidecars(&staging);
+            Err(error)
+        }
     }
-
-    let size_bytes = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-    Ok(BackupReport {
-        path: target.display().to_string(),
-        size_bytes,
-        schema_version: validation.schema_version,
-        table_counts: validation.table_counts,
-    })
 }
 
 pub fn list_backups(data_dir: &Path) -> Vec<BackupEntry> {
@@ -857,32 +1642,52 @@ pub fn list_backups(data_dir: &Path) -> Vec<BackupEntry> {
     out
 }
 
-fn remove_wal_sidecars(db_path: &Path) {
-    let base = db_path.to_string_lossy();
-    let _ = fs::remove_file(format!("{base}-wal"));
-    let _ = fs::remove_file(format!("{base}-shm"));
+fn validate_restore_source(db_path: &Path, backup_path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(backup_path)
+        .map_err(|_| format!("Backup file not found: {}", backup_path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "Backup path must be a regular file, not a symlink or reparse point: {}",
+            backup_path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!("Backup file not found: {}", backup_path.display()));
+    }
+    let source = fs::canonicalize(backup_path)
+        .map_err(|e| format!("resolve {}: {e}", backup_path.display()))?;
+    if db_path.exists() {
+        let live =
+            fs::canonicalize(db_path).map_err(|e| format!("resolve {}: {e}", db_path.display()))?;
+        if source == live {
+            return Err("Cannot restore the live Vantage database onto itself.".into());
+        }
+    } else if backup_path == db_path {
+        return Err("Cannot restore the live Vantage database onto itself.".into());
+    }
+    Ok(())
 }
 
 /// Safely restores `db_path` from `backup_path`:
-/// 1. Validates `backup_path` (integrity + Vantage tables) before touching anything.
-/// 2. Creates a pre-restore safety backup of the current database.
-/// 3. Copies into a staging file, migrates to latest schema, and verifies integrity.
-/// 4. Atomically swaps the staging file into `db_path` without stale WAL sidecars.
+/// 1. Holds the exclusive `vantage.lock` so an active CLI session blocks it.
+/// 2. Validates `backup_path` (integrity + Vantage tables) before touching anything.
+/// 3. Creates a pre-restore safety backup of the current database.
+/// 4. Copies into a staging file, migrates, checkpoints, and verifies integrity.
+/// 5. Atomically swaps staging into `db_path`; `.restore-old` is kept until commit.
 pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreReport, String> {
-    if !backup_path.is_file() {
-        return Err(format!("Backup file not found: {}", backup_path.display()));
-    }
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let _lock = acquire_lock(data_dir)?;
+    validate_restore_source(db_path, backup_path)?;
     let check = validate_database(backup_path)?;
     if !check.valid {
         return Err(format!("Cannot restore invalid backup: {}", check.message));
     }
 
     let safety_backup = if db_path.is_file() {
-        let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
         let dir = backups_dir(data_dir);
         fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let safety_path = timestamped_backup_file(&dir, "pre-restore");
-        let report = create_backup(db_path, Some(&safety_path))?;
+        let report = create_backup_to(db_path, &safety_path)?;
         Some(report.path)
     } else {
         None
@@ -892,9 +1697,9 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
 
-    let staging = PathBuf::from(format!("{}.restore-tmp", db_path.display()));
-    let _ = fs::remove_file(&staging);
-    remove_wal_sidecars(&staging);
+    let staging = restore_tmp_path(db_path);
+    remove_file_if_exists(&staging)?;
+    remove_wal_sidecars(&staging)?;
 
     let stage_result = (|| -> Result<ValidationReport, String> {
         let src_conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -904,16 +1709,12 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
 
         let staged_conn = open(&staging).map_err(|e| format!("open staged db: {e}"))?;
         migrate(&staged_conn)?;
-        let _: (i32, i32, i32) = staged_conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(|e| format!("checkpoint staged db: {e}"))?;
+        checkpoint_truncate(&staged_conn, "staged database")?;
         let _: String = staged_conn
             .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
             .map_err(|e| format!("finalize staged db journal: {e}"))?;
         drop(staged_conn);
-        remove_wal_sidecars(&staging);
+        remove_wal_sidecars(&staging)?;
 
         let verified = validate_database(&staging)?;
         if !verified.valid {
@@ -929,41 +1730,16 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
         Ok(v) => v,
         Err(err) => {
             let _ = fs::remove_file(&staging);
-            remove_wal_sidecars(&staging);
+            let _ = remove_wal_sidecars(&staging);
             return Err(err);
         }
     };
 
-    // Checkpoint and remove WAL sidecars on the live file before swapping.
-    if db_path.is_file() {
-        if let Ok(live) = Connection::open(db_path) {
-            let _ = live.busy_timeout(Duration::from_millis(5000));
-            let _ = live.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-    }
-    let old_tmp = PathBuf::from(format!("{}.restore-old", db_path.display()));
-    let _ = fs::remove_file(&old_tmp);
-    remove_wal_sidecars(db_path);
-
-    if db_path.exists() {
-        if let Err(err) = fs::rename(db_path, &old_tmp) {
-            let _ = fs::remove_file(&staging);
-            return Err(format!("could not replace database file: {err}"));
-        }
-    }
-
-    if let Err(err) = fs::rename(&staging, db_path) {
-        if old_tmp.exists() {
-            let _ = fs::rename(&old_tmp, db_path);
-        }
+    if let Err(err) = commit_staged_database(db_path, &staging) {
         let _ = fs::remove_file(&staging);
-        return Err(format!(
-            "could not move restored database into place: {err}"
-        ));
+        let _ = remove_wal_sidecars(&staging);
+        return Err(err);
     }
-
-    let _ = fs::remove_file(&old_tmp);
-    remove_wal_sidecars(db_path);
 
     // Re-open once in WAL mode so subsequent connections see a clean WAL db.
     let live_conn = open(db_path).map_err(|e| format!("reopen restored db: {e}"))?;
@@ -974,6 +1750,77 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
         safety_backup,
         schema_version: verified.schema_version,
         table_counts: verified.table_counts,
+    })
+}
+
+#[derive(Debug)]
+pub struct ResetDatabaseReport {
+    pub schema_version: i64,
+    pub safety_backup: Option<String>,
+}
+
+/// Holds the exclusive lock, writes a mandatory safety backup when the live
+/// database exists, stages a fresh database, and atomically swaps it into place.
+pub fn reset_database(db_path: &Path) -> Result<ResetDatabaseReport, String> {
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let _lock = acquire_lock(data_dir)?;
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+
+    let safety_backup = if db_path.is_file() {
+        let dir = backups_dir(data_dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let safety_path = timestamped_backup_file(&dir, "pre-reset");
+        let report = create_backup_to(db_path, &safety_path)?;
+        if !Path::new(&report.path).is_file() {
+            return Err("Safety backup was not written; workspace reset aborted.".into());
+        }
+        Some(report.path)
+    } else {
+        None
+    };
+
+    let staging = restore_tmp_path(db_path);
+    remove_file_if_exists(&staging)?;
+    remove_wal_sidecars(&staging)?;
+    let stage_result = (|| -> Result<InitReport, String> {
+        let init = initialize(&staging)?;
+        let staged_conn = open(&staging).map_err(|e| format!("open staged db: {e}"))?;
+        checkpoint_truncate(&staged_conn, "staged database")?;
+        let _: String = staged_conn
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+            .map_err(|e| format!("finalize staged db journal: {e}"))?;
+        drop(staged_conn);
+        remove_wal_sidecars(&staging)?;
+        let verified = validate_database(&staging)?;
+        if !verified.valid {
+            return Err(format!(
+                "Fresh reset database failed validation: {}",
+                verified.message
+            ));
+        }
+        Ok(init)
+    })();
+
+    let init = match stage_result {
+        Ok(init) => init,
+        Err(err) => {
+            let _ = fs::remove_file(&staging);
+            let _ = remove_wal_sidecars(&staging);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = commit_staged_database(db_path, &staging) {
+        let _ = fs::remove_file(&staging);
+        let _ = remove_wal_sidecars(&staging);
+        return Err(err);
+    }
+
+    Ok(ResetDatabaseReport {
+        schema_version: init.schema_version,
+        safety_backup,
     })
 }
 
@@ -1361,6 +2208,89 @@ mod tests {
     }
 
     #[test]
+    fn legacy_import_preserves_destination_and_recovers_after_failure() {
+        let old_dir = unique_temp_dir("legacy-recover-src");
+        let new_dir = old_dir.join("Vantage");
+        let source = old_dir.join(LEGACY_DB_FILE);
+        fs::create_dir_all(&new_dir).unwrap();
+        let stale = new_dir.join(format!(".{DB_FILE}.legacy-crashed.tmp"));
+        let stale_bytes = b"leftover from a crashed import".to_vec();
+        fs::write(&stale, &stale_bytes).unwrap();
+        fs::write(&source, b"not a database").unwrap();
+
+        let failed = migrate_legacy(&new_dir, &old_dir);
+        assert_eq!(failed.outcome, LegacyOutcome::Failed);
+        assert!(!new_dir.join(DB_FILE).exists());
+        assert_eq!(
+            fs::read(&stale).unwrap(),
+            stale_bytes,
+            "unrelated temp files must not be deleted"
+        );
+        let temps: Vec<String> = fs::read_dir(&new_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(&format!(".{DB_FILE}.legacy-")))
+            .collect();
+        assert_eq!(
+            temps,
+            vec![format!(".{DB_FILE}.legacy-crashed.tmp")],
+            "only this attempt's unique temp file is cleaned"
+        );
+
+        fs::remove_file(&source).unwrap();
+        legacy_fixture(&source, false);
+        let retried = migrate_legacy(&new_dir, &old_dir);
+        assert_eq!(
+            retried.outcome,
+            LegacyOutcome::Migrated,
+            "{:?}",
+            retried.message
+        );
+        let conn = open(&new_dir.join(DB_FILE)).unwrap();
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM notes"), 1);
+        drop(conn);
+        assert_eq!(
+            fs::read(&stale).unwrap(),
+            stale_bytes,
+            "a later successful run leaves unrelated files alone"
+        );
+
+        // A destination without the legacy marker must be preserved, not
+        // overwritten or deleted, even when an import is attempted.
+        let old_conflict = unique_temp_dir("legacy-existing-src");
+        let new_conflict = unique_temp_dir("legacy-existing-dest");
+        let conflict_source = old_conflict.join(LEGACY_DB_FILE);
+        legacy_fixture(&conflict_source, false);
+        let dest = new_conflict.join(DB_FILE);
+        initialize(&dest).expect("existing destination without marker");
+        {
+            let conn = open(&dest).unwrap();
+            conn.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at)
+                 VALUES ('manual', 'test', 'Existing destination', 'keep me', datetime('now'))",
+                [],
+            )
+            .unwrap();
+        }
+        let dest_before = fs::read(&dest).unwrap();
+        let source_before = fs::read(&conflict_source).unwrap();
+        let conflict = migrate_legacy(&new_conflict, &old_conflict);
+        assert_eq!(conflict.outcome, LegacyOutcome::Conflict);
+        assert!(conflict.message.unwrap().contains("untouched"));
+        assert_eq!(fs::read(&dest).unwrap(), dest_before);
+        assert_eq!(fs::read(&conflict_source).unwrap(), source_before);
+        let conn = open(&dest).unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM notes WHERE title = 'Existing destination'"
+            ),
+            1
+        );
+    }
+
+    #[test]
     fn existing_destination_and_legacy_source_report_a_conflict() {
         let old_dir = unique_temp_dir("conflict-src");
         let new_dir = unique_temp_dir("conflict-dest");
@@ -1588,5 +2518,55 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(safety_count, 2);
+    }
+
+    #[test]
+    fn restore_and_reset_fail_safely_while_cli_holds_lock() {
+        let dir = unique_temp_dir("lock-safe");
+        let db_path = dir.join(DB_FILE);
+        initialize(&db_path).expect("init");
+        {
+            let conn = open(&db_path).expect("open");
+            conn.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at)
+                 VALUES ('manual', 'test', 'Keep', 'live bytes', datetime('now'))",
+                [],
+            )
+            .unwrap();
+        }
+        let snap = create_backup(&db_path, None).expect("snapshot");
+        let snap_path = PathBuf::from(&snap.path);
+        let live_before = fs::read(&db_path).expect("read live");
+
+        // Simulates a running CLI session holding byte 0 of vantage.lock.
+        let held = acquire_lock(&dir).expect("hold exclusive lock");
+        let restore_error = restore_backup(&db_path, &snap_path).expect_err("restore must fail");
+        assert!(
+            restore_error.contains("busy") || restore_error.contains("locked"),
+            "{restore_error}"
+        );
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            live_before,
+            "restore must not touch live db"
+        );
+
+        let reset_error = reset_database(&db_path).expect_err("reset must fail");
+        assert!(
+            reset_error.contains("busy") || reset_error.contains("locked"),
+            "{reset_error}"
+        );
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            live_before,
+            "reset must not touch live db"
+        );
+        drop(held);
+
+        let conn = open(&db_path).expect("open after lock release");
+        let title: String = conn
+            .query_row("SELECT title FROM notes LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "Keep");
     }
 }

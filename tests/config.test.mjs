@@ -91,6 +91,50 @@ test("the webview profile migration uses the configured identifier", () => {
   assert.match(source, /LEGACY_WEBVIEW_IDENTIFIER: &str = "com\.me\.vantage"/);
 });
 
+test("the installer policy keeps in-place upgrades and blocks silent downgrades", () => {
+  const config = readJson("src-tauri/tauri.conf.json");
+  assert.equal(
+    config.bundle.windows.wix.upgradeCode,
+    "494dbddf-df30-5227-b84c-40f339ea08d2"
+  );
+  assert.equal(config.bundle.windows.nsis.installMode, "currentUser");
+  assert.equal(config.bundle.windows.nsis.allowDowngrades, false);
+  const workflow = readText(".github/workflows/release.yml");
+  assert.match(workflow, /WINDOWS_CERTIFICATE_BASE64/);
+  assert.match(workflow, /Get-AuthenticodeSignature/);
+  assert.match(workflow, /\*\.msi/);
+  assert.match(workflow, /\*\.exe/);
+});
+
+test("the JSON export types match the versioned camelCase contract", () => {
+  const source = readText("src/lib/types.ts");
+  assert.match(source, /export type JsonExportDocument = \{/);
+  assert.match(source, /schemaVersion: 1;/);
+  assert.match(source, /exportedAt: string;/);
+  for (const key of [
+    "preferences",
+    "operatorState",
+    "workspaceProfile",
+    "workspaceSites",
+    "appMeta",
+    "platforms",
+    "workSessions",
+    "payouts",
+    "pipelineLogs",
+    "dailyTargets",
+    "weeklySchedule",
+    "notes",
+    "todos",
+  ]) {
+    assert.match(source, new RegExp(`\\b${key}:`), `JsonExportDocument has ${key}`);
+  }
+  const prefsBlock = source.slice(
+    source.indexOf("export type ExportPreferences"),
+    source.indexOf("export type ExportOperatorState")
+  );
+  assert.doesNotMatch(prefsBlock, /[a-z]_[a-z]/, "export preference fields use camelCase");
+});
+
 test("every screenshot in the README exists", () => {
   const readme = readText("README.md");
   const sources = [...readme.matchAll(/<img[^>]+src="([^"]+)"/g)].map((match) => match[1]);

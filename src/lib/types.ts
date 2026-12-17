@@ -89,7 +89,15 @@ export type GpuStatus = {
   layers: number | null;
   note: string;
   chosen: string | null;
+  serverPath: string | null;
+  modelPath: string | null;
   cards: GpuCard[];
+};
+
+export type DestructiveConfirmation = {
+  token: string;
+  action: string;
+  expiresInSecs: number;
 };
 
 export type ReviewOutcome = {
@@ -244,4 +252,115 @@ export type CsvExportReport = {
   directory: string;
   files: string[];
   totalRows: number;
+};
+
+export type ExportPreferences = {
+  id: number;
+  currency: "USD" | "INR";
+  timezone: string;
+  soundEnabled: boolean;
+  updatedAt: string;
+  theme: string;
+  weekStartDay: "mon" | "sun";
+  productivityGoalHours: number;
+  preferredCategories: string[];
+  preferredPlatforms: string[];
+  onboardingCompleted: boolean;
+  displayName: string;
+  language: string;
+  country: string;
+  dateFormat: string;
+  notificationEnabled: boolean;
+  focusSessionMins: number;
+  monthlyEarningsTarget: number;
+  operatorPinSalt: string | null;
+  operatorPinVerifier: string | null;
+};
+
+export type ExportOperatorState = {
+  xp: number;
+  visitDays: string[];
+  debriefReason: string;
+  debriefResult: unknown | null;
+  localstorageMigrated: boolean;
+  updatedAt: string;
+};
+
+export type ExportWorkspaceProfile = {
+  id: number;
+  focusAreas: string[];
+  onboardedAt: string | null;
+  updatedAt: string;
+  currency: WorkspaceCurrency;
+  weeklyTargetHours: number;
+  energyMatrix: EnergyMatrix;
+};
+
+export type ExportWorkspaceSite = {
+  id: string;
+  name: string;
+  url: string;
+  category: string;
+  role: string;
+  board: boolean;
+  custom: boolean;
+  createdAt: string;
+  targetRate: number;
+};
+
+export type ExportAppMeta = { key: string; value: string };
+
+export type ExportPlatform = {
+  id: string;
+  status: string;
+  lastCheckedAt: string | null;
+  nextAction: string | null;
+  blocker: string | null;
+};
+
+export type ExportWorkSession = {
+  id: number;
+  platformId: string | null;
+  startedAt: string;
+  durationMins: number;
+  focusMode: boolean;
+  notes: string | null;
+};
+
+export type ExportPayout = {
+  id: number;
+  platformId: string | null;
+  paidAt: string;
+  amountUsd: number;
+  settledInr: number | null;
+};
+
+export type ExportPipelineLog = {
+  logDate: string;
+  metric: string;
+  count: number;
+};
+
+export type ExportDailyTarget = {
+  metric: string;
+  target: number;
+};
+
+export type JsonExportDocument = {
+  app: "Vantage";
+  schemaVersion: 1;
+  exportedAt: string;
+  preferences: ExportPreferences | null;
+  operatorState: ExportOperatorState | null;
+  workspaceProfile: ExportWorkspaceProfile | null;
+  workspaceSites: ExportWorkspaceSite[];
+  appMeta: ExportAppMeta[];
+  platforms: ExportPlatform[];
+  workSessions: ExportWorkSession[];
+  payouts: ExportPayout[];
+  pipelineLogs: ExportPipelineLog[];
+  dailyTargets: ExportDailyTarget[];
+  weeklySchedule: ScheduleDay[];
+  notes: Note[];
+  todos: TodoItem[];
 };

@@ -7,7 +7,7 @@ type Props = {
   profile: OperatorGate | null;
   loadError: string | null;
   onRetry: () => void;
-  onContinue: (profile: OperatorGate, intent: "unlock" | "setup") => Promise<void>;
+  onContinue: (profile: OperatorGate, intent: "unlock" | "setup", currentPin: string | null) => Promise<void>;
   onRestore: (path: string) => Promise<void>;
 };
 
@@ -46,12 +46,14 @@ export default function OperatorLogin({ profile, loadError, onRetry, onContinue,
     setBusy(true);
     try {
       let credentials: Pick<OperatorGate, "pinSalt" | "pinVerifier"> = { pinSalt: null, pinVerifier: null };
+      let currentPin: string | null = null;
       if (pinConfigured) {
         if (!(await verifyPin(pin, profile.pinSalt!, profile.pinVerifier!))) {
           setError("The local PIN is incorrect.");
           return;
         }
         credentials = { pinSalt: profile.pinSalt, pinVerifier: profile.pinVerifier };
+        currentPin = pin;
       } else if (pinMode === "pin") {
         if (pin !== confirmPin) {
           setError("The PIN entries don’t match.");
@@ -61,7 +63,7 @@ export default function OperatorLogin({ profile, loadError, onRetry, onContinue,
         credentials = { pinSalt: created.salt, pinVerifier: created.verifier };
       }
 
-      await onContinue({ displayName: cleanName, ...credentials }, intent);
+      await onContinue({ displayName: cleanName, ...credentials }, intent, currentPin);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -161,7 +163,7 @@ export default function OperatorLogin({ profile, loadError, onRetry, onContinue,
             </div>
           )}
 
-          {pinConfigured && <p className="font-mono text-[10px] text-slate-500">This local PIN gates the app UI; it does not encrypt the database file.</p>}
+          {(pinConfigured || pinMode === "pin") && <p className="font-mono text-[10px] text-slate-500">This local PIN is a UI lock. It does not encrypt vantage.db.</p>}
           {error && <p role="alert" className="border border-rose-400/30 bg-rose-400/5 px-3 py-2 font-mono text-[11px] text-rose-200">{error}</p>}
           {loadError && <p role="alert" className="border border-rose-400/30 bg-rose-400/5 px-3 py-2 font-mono text-[11px] text-rose-200">{loadError} <button type="button" className="ml-2 underline" onClick={onRetry}>Retry</button></p>}
 

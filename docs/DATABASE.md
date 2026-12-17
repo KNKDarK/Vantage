@@ -9,6 +9,12 @@
 Supporting folders inside `%LOCALAPPDATA%\Vantage\`:
 - `backups/`: Timestamped SQLite backups (`vantage-backup-<ts>.db` and `pre-restore-<ts>.db`).
 - `exports/`: Structured JSON (`vantage-export-<ts>.json`) and CSV (`vantage-csv-<ts>/`) exports.
+
+## Export Contract
+
+Rust and Python share one JSON contract: `app`, `schemaVersion` (currently `1` for the export contract), UTC ISO-8601 `exportedAt`, `preferences`, `operatorState`, `workspaceProfile`, `workspaceSites`, `appMeta`, `platforms`, `workSessions`, `payouts`, `pipelineLogs`, `dailyTargets`, `weeklySchedule`, `notes`, and `todos`. All fields use camelCase and both runtimes export the same complete table set. CSV exports write the same 13 tables (`platforms`, `work_sessions`, `payouts`, `pipeline_logs`, `daily_targets`, `weekly_schedule`, `notes`, `todos`, `operator_state`, `user_preferences`, `workspace_profile`, `workspace_sites`, `app_meta`) with identical column headers and RFC-4180 CRLF endings.
+
+Ledger/preference currency is constrained to `USD` or `INR` by migration `0004`. `workspace_profile.currency` also accepts `EUR` as a workspace display-only budget currency; it does not change the ledger currency.
 - `config.json`: Optional local AI and repository configuration.
 
 ## Concurrency & Pragmas

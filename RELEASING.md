@@ -69,9 +69,30 @@ Release.
 ## 7. Check the published release
 
 - Both files are attached: `.msi` and `-setup.exe`.
-- `SHA256SUMS.txt` lists both files.
-- The release notes say the installers are not Authenticode-signed.
+- `SHA256SUMS.txt` lists both files, and the workflow verifies both hashes.
+- The release notes match the signing state of the installers.
 - Download each file and compare its SHA-256 with the checksum file.
+- If the release is signed, run `Get-AuthenticodeSignature` on both installers and
+  confirm the status is `Valid` before you share the release.
+
+## Upgrade, downgrade and signing policy
+
+- **In-place upgrades:** The MSI keeps the fixed `upgradeCode`
+  `494dbddf-df30-5227-b84c-40f339ea08d2`; the NSIS setup uses
+  `installMode: currentUser`. Install a newer version over an older one of the
+  same installer type. Do not install the NSIS setup over an MSI install.
+- **No silent downgrade:** `allowDowngrades: false` is set for NSIS. The MSI
+  also refuses an older version over a newer one. To go down a version, uninstall
+  first, then install the older package, and keep a backup of `vantage.db`.
+- **Checksums:** Every release publishes `SHA256SUMS.txt` with entries for both
+  the MSI and NSIS files. The workflow checks that both artifacts exist and
+  recomputes both hashes before publishing.
+- **Optional Authenticode signing:** Signing runs only when the repository
+  secrets `WINDOWS_CERTIFICATE_BASE64` (base64 PFX) and
+  `WINDOWS_CERTIFICATE_PASSWORD` are set. The workflow signs both installers and
+  verifies each signature with `Get-AuthenticodeSignature`. Without those
+  secrets, unsigned installers still build and pass the checks; the release
+  notes then warn about SmartScreen.
 
 ## One-time maintainer setup (GitHub)
 
@@ -91,9 +112,9 @@ These settings live on GitHub, not in the repo. A clone cannot set them.
 
 ## Notes
 
-- **Signing.** The installers are unsigned. Expect the SmartScreen warning.
-  If you buy a code-signing certificate, set the signing variables that
-  `tauri build` reads, then state the change in the release notes.
+- **Signing.** Unsigned installers show a SmartScreen warning. To sign, add
+  the two optional GitHub secrets described above. Do not claim a release is
+  signed unless `Get-AuthenticodeSignature` returns `Valid` for both files.
 - **No automatic updates.** Vantage has no updater. Users get a fix only when
   they download and run the new installer.
 - **Do not move an existing tag.** Add a new patch version instead.

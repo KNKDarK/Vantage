@@ -17,7 +17,7 @@ import type {
 } from "./lib/types";
 import { clientLoadPlan, type ClientLoadMode } from "./lib/sessionLoad";
 import { longDate } from "./lib/format";
-import { dayPlatforms } from "./lib/schedule";
+import { dayPlatforms, type ScheduleDayPatch } from "./lib/schedule";
 import { audio } from "./lib/audio";
 import {
   CURRENCY_KEY,
@@ -399,11 +399,19 @@ export default function App() {
   );
 
   const updateDay = useCallback(
-    async (dayIdx: number, patch: { focusPlan?: string; blockMins?: number }) => {
+    async (dayIdx: number, patch: ScheduleDayPatch) => {
       try {
-        absorb(await api.updateSchedule(dayIdx, patch.focusPlan ?? null, patch.blockMins ?? null));
+        absorb(
+          await api.updateSchedule(
+            dayIdx,
+            patch.category ?? null,
+            patch.focusPlan ?? null,
+            patch.blockMins ?? null
+          )
+        );
       } catch (err) {
         notify(errorText(err), "err");
+        throw err;
       }
     },
     [absorb, notify]
@@ -652,6 +660,7 @@ export default function App() {
           schedule={data.schedule}
           todayIdx={data.todayIdx}
           week={data.week}
+          weeklyTargetHours={data.weeklyTargetHours ?? null}
           onStartBlock={startBlock}
           onUpdateDay={updateDay}
         />

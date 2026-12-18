@@ -1,8 +1,17 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ScheduleDay, WeekBucket } from "../lib/types";
 import { mins } from "../lib/format";
-import { blockPlatform } from "../lib/schedule";
+import {
+  SCHEDULE_CATEGORY_IDS,
+  blockPlatform,
+  buildDayPatch,
+  categoryShares,
+  daySharePercentages,
+  totalScheduleMins,
+  type ScheduleDayDraft,
+  type ScheduleDayPatch,
+} from "../lib/schedule";
 import { Play, X } from "./icons";
 import { ResizablePanel } from "./ui";
 
@@ -79,28 +88,75 @@ type Props = {
   schedule: ScheduleDay[];
   todayIdx: number;
   week: WeekBucket[];
+  weeklyTargetHours?: number | null;
   onStartBlock: (mins: number, platformId: string | null) => void;
-  onUpdateDay: (dayIdx: number, patch: { focusPlan?: string; blockMins?: number }) => void;
+  onUpdateDay: (dayIdx: number, patch: ScheduleDayPatch) => Promise<void>;
 };
 
-export default function TodayBlock({ schedule, todayIdx, week, onStartBlock, onUpdateDay }: Props) {
+export default function TodayBlock({
+  schedule,
+  todayIdx,
+  week,
+  weeklyTargetHours,
+  onStartBlock,
+  onUpdateDay,
+}: Props) {
   const [expanded, setExpanded] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
+  const flushHandlers = useRef(new Map<number, () => Promise<boolean>>());
+
+  const registerFlush = useCallback((dayIdx: number, handler: (() => Promise<boolean>) | null) => {
+    if (handler) flushHandlers.current.set(dayIdx, handler);
+    else flushHandlers.current.delete(dayIdx);
+  }, []);
+
+  const closeModal = useCallback(async () => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
+    try {
+      let allSaved = true;
+      for (const handler of Array.from(flushHandlers.current.values())) {
+        const saved = await handler();
+        if (!saved) allSaved = false;
+      }
+      if (allSaved) setExpanded(false);
+    } finally {
+      closingRef.current = false;
+      setClosing(false);
+    }
+  }, []);
+
   const today = schedule.find((day) => day.dayIdx === todayIdx) ?? schedule[0];
 
   useEffect(() => {
     if (!expanded) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setExpanded(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void closeModal();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [expanded]);
+  }, [expanded, closeModal]);
 
   if (!today) return null;
   const category = meta(today.category);
   const totalActual = week.reduce((sum, bucket) => sum + bucket.actualMins, 0);
   const totalTarget = week.reduce((sum, bucket) => sum + bucket.targetMins, 0);
   const pct = totalTarget > 0 ? Math.min(100, Math.round((totalActual / totalTarget) * 100)) : 0;
+  const totalPlanned = totalScheduleMins(schedule);
+  const plannedShares = categoryShares(schedule);
+  const dayPercents = daySharePercentages(schedule);
+  const todayDayPct = dayPercents[today.dayIdx] ?? 0;
+  const targetMins =
+    typeof weeklyTargetHours === "number" &&
+    Number.isFinite(weeklyTargetHours) &&
+    weeklyTargetHours > 0
+      ? Math.round(weeklyTargetHours * 60)
+      : null;
 
   return (
     <ResizablePanel id="today" className="hud-cut-sm space-y-4 p-4 sm:p-5">
@@ -123,7 +179,7 @@ export default function TodayBlock({ schedule, todayIdx, week, onStartBlock, onU
                 {category.label.toUpperCase()} CAMPAIGN
               </span>
               <span className="font-mono text-xs font-semibold text-slate-300">
-                {mins(today.blockMins)} · {today.sharePct}% OF WEEK
+                {mins(today.blockMins)} · {todayDayPct}% OF WEEK
               </span>
             </div>
             <p className="mt-1 max-w-[58rem] text-xs leading-relaxed text-slate-300 sm:text-sm">
@@ -142,7 +198,7 @@ export default function TodayBlock({ schedule, todayIdx, week, onStartBlock, onU
               ) : null}
               <span className="text-slate-500">
                 {today.suggestedPlatforms.length > 0
-                  ? today.suggestedPlatforms.join(' · ')
+                  ? today.suggestedPlatforms.join(" · ")
                   : "No platform lock — free recon"}
               </span>
             </div>
@@ -228,35 +284,72 @@ export default function TodayBlock({ schedule, todayIdx, week, onStartBlock, onU
         ? createPortal(
             <div
               data-hud-modal="open"
-              className="fixed inset-0 z-40 flex items-start justify-center overflow-auto bg-[#04060a]/80 p-4 backdrop-blur-md sm:p-8"
+              className="fixed inset-0 z-40 flex items-start justify-center overflow-auto bg-[#04060a]/80 p-3 backdrop-blur-md sm:p-5"
             >
-              <div className="hud-panel hud-cut reticle-box animate-rise w-full max-w-[1500px] p-4">
-                <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
-                  <div>
-                    <h3 className="font-display text-sm font-bold uppercase tracking-widest text-cyan-300">
-                      WEEK PLAN {"//"} 7-DAY TACTICAL MATRIX
-                    </h3>
-                    <p className="mt-0.5 font-mono text-[10.5px] text-slate-500">
-                      Edit a day's focus and block minutes — changes save when you leave the field.
-                    </p>
+              <div className="hud-panel hud-cut reticle-box animate-rise w-full max-w-[1440px] min-w-0 p-3 sm:p-4">
+                <div className="border-b border-white/10 pb-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="font-display text-sm font-bold uppercase tracking-widest text-cyan-300">
+                        WEEK PLAN {"//"} 7-DAY TACTICAL MATRIX
+                      </h3>
+                      <p className="mt-0.5 font-mono text-[10.5px] text-slate-500">
+                        Edit a day&apos;s category, focus, or block minutes — changes save when you leave
+                        the field or close with Esc.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void closeModal()}
+                      disabled={closing}
+                      className="shrink-0 border border-white/10 bg-white/5 p-1 text-slate-400 transition hover:border-cyan-400/40 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                      aria-label="Save and close week plan"
+                      title="Save and close"
+                    >
+                      <X />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setExpanded(false)}
-                    className="border border-white/10 bg-white/5 p-1 text-slate-400 transition hover:border-cyan-400/40 hover:text-white"
-                    aria-label="Close week plan"
-                  >
-                    <X />
-                  </button>
+
+                  <div className="mt-2.5 flex flex-col gap-1.5 border border-white/10 bg-[#0b1220]/85 px-2.5 py-2 font-mono text-[10px] lg:flex-row lg:items-center lg:justify-between">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="uppercase tracking-widest text-cyan-300/75">Planned</span>
+                      <span className="num font-bold text-white">
+                        {mins(totalPlanned)} / {totalPlanned.toLocaleString("en-US")} min
+                      </span>
+                      {targetMins !== null ? (
+                        <span className="num text-slate-400">
+                          / target {mins(targetMins)} · {targetMins.toLocaleString("en-US")} min
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      {plannedShares.map((share) => {
+                        const shareMeta = meta(share.category);
+                        return (
+                          <span key={share.category} className="inline-flex items-center gap-1">
+                            <span
+                              className="h-1.5 w-1.5 shrink-0"
+                              style={{ backgroundColor: shareMeta.hex }}
+                            />
+                            <span className={`font-bold uppercase ${shareMeta.text}`}>
+                              {shareMeta.label} {share.sharePct}%
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
 
-                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+                <div className="mt-3 grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
                   {schedule.map((day) => (
                     <WeekDayCard
                       key={day.dayIdx}
                       day={day}
                       today={day.dayIdx === todayIdx}
+                      daySharePct={dayPercents[day.dayIdx] ?? 0}
                       onUpdateDay={onUpdateDay}
+                      registerFlush={registerFlush}
                     />
                   ))}
                 </div>
@@ -272,88 +365,236 @@ export default function TodayBlock({ schedule, todayIdx, week, onStartBlock, onU
 function WeekDayCard({
   day,
   today,
+  daySharePct,
   onUpdateDay,
+  registerFlush,
 }: {
   day: ScheduleDay;
   today: boolean;
-  onUpdateDay: (dayIdx: number, patch: { focusPlan?: string; blockMins?: number }) => void;
+  daySharePct: number;
+  onUpdateDay: (dayIdx: number, patch: ScheduleDayPatch) => Promise<void>;
+  registerFlush: (dayIdx: number, handler: (() => Promise<boolean>) | null) => void;
 }) {
   const [plan, setPlan] = useState(day.focusPlan);
   const [blockMins, setBlockMins] = useState(String(day.blockMins));
-  const category = meta(day.category);
+  const [selectedCategory, setSelectedCategory] = useState(day.category);
+  const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [error, setError] = useState<string | null>(null);
+  const dayRef = useRef(day);
+  dayRef.current = day;
+  const draftRef = useRef<ScheduleDayDraft>({
+    category: day.category,
+    plan: day.focusPlan,
+    blockMins: String(day.blockMins),
+  });
+  const prevDayRef = useRef({
+    category: day.category,
+    plan: day.focusPlan,
+    blockMins: day.blockMins,
+  });
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const statusRef = useRef(status);
+  statusRef.current = status;
+
+  // Sync external/server updates without clobbering a locally edited field.
+  useEffect(() => {
+    const previous = prevDayRef.current;
+    const next = {
+      category: day.category,
+      plan: day.focusPlan,
+      blockMins: day.blockMins,
+    };
+    if (day.category !== previous.category) {
+      setSelectedCategory((current) => {
+        if (current !== previous.category) return current;
+        draftRef.current = { ...draftRef.current, category: next.category };
+        return next.category;
+      });
+    }
+    if (day.focusPlan !== previous.plan) {
+      setPlan((current) => {
+        if (current !== previous.plan) return current;
+        draftRef.current = { ...draftRef.current, plan: next.plan };
+        return next.plan;
+      });
+    }
+    if (day.blockMins !== previous.blockMins) {
+      setBlockMins((current) => {
+        const previousText = String(previous.blockMins);
+        if (current !== previousText) return current;
+        const nextText = String(next.blockMins);
+        draftRef.current = { ...draftRef.current, blockMins: nextText };
+        return nextText;
+      });
+    }
+    prevDayRef.current = next;
+  }, [day.category, day.focusPlan, day.blockMins]);
+
+  const commitPatch = useCallback(
+    (patch: ScheduleDayPatch): Promise<void> => {
+      const run = async () => {
+        setStatus("saving");
+        setError(null);
+        try {
+          await onUpdateDay(day.dayIdx, patch);
+          setStatus("saved");
+        } catch (err) {
+          const message =
+            err instanceof Error && err.message
+              ? err.message
+              : typeof err === "string" && err
+                ? err
+                : "Could not save changes.";
+          setError(message);
+          setStatus("error");
+          throw err;
+        }
+      };
+      const next = queueRef.current.then(run, run);
+      queueRef.current = next.catch(() => undefined);
+      return next;
+    },
+    [day.dayIdx, onUpdateDay]
+  );
+
+  const flushDraft = useCallback(async (): Promise<boolean> => {
+    const result = buildDayPatch(dayRef.current, draftRef.current);
+    if (result.error) {
+      setError(result.error);
+      setStatus("error");
+      return false;
+    }
+    if (!result.patch) {
+      if (statusRef.current === "error") {
+        setError(null);
+        setStatus("idle");
+      }
+      return true;
+    }
+    try {
+      await commitPatch(result.patch);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [commitPatch]);
 
   useEffect(() => {
-    setPlan(day.focusPlan);
-    setBlockMins(String(day.blockMins));
-  }, [day.focusPlan, day.blockMins]);
+    registerFlush(day.dayIdx, flushDraft);
+    return () => registerFlush(day.dayIdx, null);
+  }, [day.dayIdx, flushDraft, registerFlush]);
 
-  function savePlan() {
-    const next = plan.trim();
-    if (next && next !== day.focusPlan) onUpdateDay(day.dayIdx, { focusPlan: next });
+  function markEditing() {
+    setError(null);
+    setStatus("idle");
   }
 
-  function saveMins() {
-    const parsed = Number(blockMins);
-    const next = Number.isFinite(parsed) ? Math.max(0, Math.min(1440, Math.round(parsed))) : day.blockMins;
-    if (next !== day.blockMins) onUpdateDay(day.dayIdx, { blockMins: next });
-    else setBlockMins(String(day.blockMins));
+  function changeCategory(next: string) {
+    draftRef.current = { ...draftRef.current, category: next };
+    setSelectedCategory(next);
+    markEditing();
+    if (next !== dayRef.current.category) {
+      void commitPatch({ category: next }).catch(() => undefined);
+    }
   }
+
+  const category = meta(selectedCategory);
+  const categoryIds = (SCHEDULE_CATEGORY_IDS as readonly string[]).includes(selectedCategory)
+    ? SCHEDULE_CATEGORY_IDS
+    : [selectedCategory, ...SCHEDULE_CATEGORY_IDS];
 
   return (
     <div
-      className={`flex flex-col gap-1.5 border bg-black/60 p-2.5 ${
-        today ? "border-cyan-400/60 bg-cyan-400/[0.06]" : "border-white/10"
+      className={`flex min-w-0 flex-col gap-1.5 border p-2.5 ${
+        today ? "border-cyan-400/60 bg-[#0c1b2a]" : "border-white/10 bg-[#0d1320]/90"
       }`}
     >
-      <div className="flex items-center justify-between font-mono">
+      <div className="flex items-center justify-between gap-1.5 font-mono">
         <span className={`text-[11px] font-bold uppercase ${today ? "text-cyan-300" : "text-slate-200"}`}>
           {day.dayName}
         </span>
-        <span className={`text-[8.5px] ${today ? "font-bold text-amber-300" : "text-slate-600"}`}>
-          {today ? "ACTIVE" : `${day.sharePct}%`}
-        </span>
+        <div className="flex shrink-0 items-center gap-1">
+          {today ? (
+            <span className="border border-amber-300/40 bg-amber-300/10 px-1 py-0.5 text-[7.5px] font-bold uppercase tracking-wide text-amber-300">
+              ACTIVE
+            </span>
+          ) : null}
+          <span
+            className="num text-[9px] font-semibold text-slate-400"
+            title="Share of total planned weekly minutes"
+          >
+            {daySharePct}%
+          </span>
+        </div>
       </div>
 
-      <span className={`font-mono text-[8.5px] font-bold uppercase tracking-[0.12em] ${category.text}`}>
-        {category.label}
-      </span>
+      <select
+        value={selectedCategory}
+        onChange={(e) => changeCategory(e.target.value)}
+        aria-label={`${day.dayName} category`}
+        className={`week-plan-select h-7 w-full min-w-0 cursor-pointer border border-white/10 bg-[#131c2e]/75 px-1.5 font-mono text-[10px] font-bold uppercase tracking-wider outline-none transition focus:border-cyan-400/50 ${category.text}`}
+      >
+        {categoryIds.map((id) => (
+          <option key={id} value={id} className="bg-[#0d1320] text-slate-200">
+            {meta(id).label}
+          </option>
+        ))}
+      </select>
 
-      <label className="flex items-center gap-1.5 font-mono text-[9px] text-slate-500">
-        <span className="shrink-0">Block</span>
+      <label className="grid grid-cols-[2.1rem_minmax(0,1fr)_0.75rem] items-center gap-1 font-mono text-[9px] text-slate-500">
+        <span className="leading-none">Block</span>
         <input
           type="number"
+          inputMode="numeric"
           min={0}
           max={1440}
           step={5}
           value={blockMins}
-          onChange={(e) => setBlockMins(e.target.value)}
-          onBlur={saveMins}
+          onChange={(e) => {
+            draftRef.current = { ...draftRef.current, blockMins: e.target.value };
+            setBlockMins(e.target.value);
+            markEditing();
+          }}
+          onBlur={() => void flushDraft()}
           onKeyDown={(e) => {
-            if (e.key === "Enter") e.currentTarget.blur();
-            if (e.key === "Escape") {
-              setBlockMins(String(day.blockMins));
+            if (e.key === "Enter") {
+              e.preventDefault();
               e.currentTarget.blur();
             }
           }}
-          className="num w-full border border-white/10 bg-black/60 px-1.5 py-1 font-mono text-[10.5px] text-slate-200 outline-none focus:border-cyan-400/50"
+          aria-label={`${day.dayName} block minutes`}
+          aria-invalid={error ? true : undefined}
+          className="week-plan-input num h-7 w-full min-w-0 border border-white/10 bg-[#131c2e]/75 px-1.5 text-center font-mono text-[10.5px] text-slate-100 outline-none transition focus:border-cyan-400/50"
         />
-        <span className="shrink-0">m</span>
+        <span className="leading-none">m</span>
       </label>
 
       <textarea
         value={plan}
         rows={4}
-        onChange={(e) => setPlan(e.target.value)}
-        onBlur={savePlan}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            setPlan(day.focusPlan);
-            e.currentTarget.blur();
-          }
+        onChange={(e) => {
+          draftRef.current = { ...draftRef.current, plan: e.target.value };
+          setPlan(e.target.value);
+          markEditing();
         }}
-        className="w-full resize-none border border-white/10 bg-black/60 px-1.5 py-1 font-mono text-[10.5px] leading-snug text-slate-300 outline-none focus:border-cyan-400/50"
+        onBlur={() => void flushDraft()}
+        className="week-plan-input week-plan-textarea w-full min-w-0 resize-none border border-white/10 bg-[#131c2e]/75 px-1.5 py-1 font-mono text-[10.5px] leading-snug text-slate-300 outline-none transition focus:border-cyan-400/50"
         aria-label={`${day.dayName} focus plan`}
       />
+
+      <div className="min-h-[12px] font-mono text-[8.5px] leading-tight" aria-live="polite">
+        {status === "error" && error ? (
+          <span className="break-words text-rose-300" role="alert">
+            {error}
+          </span>
+        ) : status === "saving" ? (
+          <span className="text-cyan-300">Saving…</span>
+        ) : status === "saved" ? (
+          <span className="text-emerald-300">Saved</span>
+        ) : (
+          <span className="text-slate-600">Auto-save</span>
+        )}
+      </div>
     </div>
   );
 }

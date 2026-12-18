@@ -118,6 +118,7 @@ struct Dashboard {
     schedule: Vec<ScheduleDay>,
     today_idx: i64,
     week: Vec<WeekBucket>,
+    weekly_target_hours: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -516,8 +517,85 @@ fn schedule_plan_text(category: &str) -> &'static str {
     }
 }
 
+const SCHEDULE_CATEGORIES: [&str; 8] = [
+    "job_applying",
+    "freelancing",
+    "ai_training",
+    "dev",
+    "learning",
+    "bug_bounty",
+    "review",
+    "general",
+];
+
+fn is_schedule_category(value: &str) -> bool {
+    SCHEDULE_CATEGORIES.contains(&value)
+}
+
+/// Allocates `total` whole units across `weights` with largest-remainder rounding.
+fn largest_remainder_allocate(total: i64, weights: &[i64]) -> Vec<i64> {
+    let weight_sum: i128 = weights
+        .iter()
+        .map(|weight| i128::from((*weight).max(0)))
+        .sum();
+    if total <= 0 || weight_sum == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut alloc = Vec::with_capacity(weights.len());
+    let mut remainders = Vec::with_capacity(weights.len());
+    for (index, weight) in weights.iter().enumerate() {
+        let scaled = i128::from((*weight).max(0)) * i128::from(total);
+        alloc.push((scaled / weight_sum) as i64);
+        remainders.push((scaled % weight_sum, index));
+    }
+    let allocated: i64 = alloc.iter().sum();
+    let mut left = total - allocated;
+    remainders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, index) in remainders {
+        if left <= 0 {
+            break;
+        }
+        alloc[index] += 1;
+        left -= 1;
+    }
+    alloc
+}
+
+fn largest_remainder_percentages(values: &[i64]) -> Vec<i64> {
+    largest_remainder_allocate(100, values)
+}
+
+/// `weekly_schedule.share_pct` stores category share, not day share. Recompute
+/// it from live block minutes after every category or block edit.
+fn recompute_schedule_shares(conn: &Connection) -> rusqlite::Result<()> {
+    let schedule = load_schedule(conn)?;
+    let mut categories: Vec<String> = Vec::new();
+    let mut minutes: Vec<i64> = Vec::new();
+    for day in &schedule {
+        let value = day.block_mins.max(0);
+        if let Some(index) = categories
+            .iter()
+            .position(|category| category == &day.category)
+        {
+            minutes[index] += value;
+        } else {
+            categories.push(day.category.clone());
+            minutes.push(value);
+        }
+    }
+    let shares = largest_remainder_percentages(&minutes);
+    for (category, share) in categories.iter().zip(shares) {
+        conn.execute(
+            "UPDATE weekly_schedule SET share_pct = ?1 WHERE category = ?2",
+            params![share, category],
+        )?;
+    }
+    Ok(())
+}
+
 /// Replaces the timetable with one built from the tracks chosen in workspace
-/// setup. Days follow the weekly energy shares; a 0% track gets no day.
+/// setup. Days and minutes are distributed by weighted quotas, then spread
+/// across the week with deficit scheduling.
 fn rebuild_schedule(
     conn: &Connection,
     focus_areas: &[String],
@@ -526,36 +604,43 @@ fn rebuild_schedule(
 ) -> rusqlite::Result<()> {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-    let tracks: Vec<(&str, i64)> = focus_areas
-        .iter()
-        .filter_map(|track| {
-            schedule_category(track)
-                .map(|category| (category, energy_matrix.get(track).copied().unwrap_or(0)))
-        })
-        .collect();
+    let mut tracks: Vec<(&str, i64)> = Vec::new();
+    for track in focus_areas {
+        let Some(category) = schedule_category(track) else {
+            continue;
+        };
+        let share = energy_matrix.get(track).copied().unwrap_or(0).max(0);
+        if share > 0 && !tracks.iter().any(|(existing, _)| *existing == category) {
+            tracks.push((category, share));
+        }
+    }
     if tracks.is_empty() {
         return Ok(());
     }
 
-    let mut days: Vec<i64> = tracks
-        .iter()
-        .map(|(_, share)| i64::from(*share > 0))
-        .collect();
-    let mut left = 7 - days.iter().sum::<i64>();
+    let total_share: i64 = tracks.iter().map(|(_, share)| *share).sum();
+    if total_share <= 0 {
+        return Ok(());
+    }
+
+    // Give every active category one day, then add the remaining days to the
+    // category furthest below its weighted quota.
+    let mut days = vec![1_i64; tracks.len()];
+    let mut left = (7_i64 - tracks.len() as i64).max(0);
     while left > 0 {
         let mut best: Option<usize> = None;
         for index in 0..tracks.len() {
-            if tracks[index].1 == 0 {
-                continue;
-            }
+            let deficit = tracks[index].1 * 7 - days[index] * total_share;
             best = match best {
-                Some(current)
-                    if tracks[index].1 * (days[current] + 1)
-                        <= tracks[current].1 * (days[index] + 1) =>
-                {
-                    Some(current)
+                Some(current) => {
+                    let current_deficit = tracks[current].1 * 7 - days[current] * total_share;
+                    if deficit > current_deficit {
+                        Some(index)
+                    } else {
+                        Some(current)
+                    }
                 }
-                _ => Some(index),
+                None => Some(index),
             };
         }
         let Some(index) = best else { break };
@@ -563,45 +648,75 @@ fn rebuild_schedule(
         left -= 1;
     }
 
+    let total_mins = weekly_target_hours.max(0.0) * 60.0;
+    let total_units = if total_mins.is_finite() {
+        (total_mins / 5.0).round().max(0.0) as i64
+    } else {
+        0
+    };
+    let weights: Vec<i64> = tracks.iter().map(|(_, share)| *share).collect();
+    let category_units = largest_remainder_allocate(total_units, &weights);
+    let category_minutes: Vec<Vec<i64>> = category_units
+        .iter()
+        .enumerate()
+        .map(|(index, units)| {
+            let count = days[index].max(1) as usize;
+            let weights = vec![1_i64; count];
+            largest_remainder_allocate(*units, &weights)
+                .into_iter()
+                .map(|units| units * 5)
+                .collect()
+        })
+        .collect();
+
     let mut remaining = days.clone();
+    let mut assigned = vec![0_i64; tracks.len()];
+    let mut next_minute = vec![0usize; tracks.len()];
     conn.execute("DELETE FROM weekly_schedule", [])?;
     for (day_idx, day_name) in DAYS.iter().enumerate() {
+        let day_number = day_idx as i64 + 1;
         let mut chosen: Option<usize> = None;
         for index in 0..tracks.len() {
             if remaining[index] == 0 {
                 continue;
             }
+            let deficit = days[index] * day_number - assigned[index] * 7;
             chosen = match chosen {
-                Some(current)
-                    if remaining[index] * days[current] <= remaining[current] * days[index] =>
-                {
-                    Some(current)
+                Some(current) => {
+                    let current_deficit = days[current] * day_number - assigned[current] * 7;
+                    if deficit > current_deficit {
+                        Some(index)
+                    } else {
+                        Some(current)
+                    }
                 }
-                _ => Some(index),
+                None => Some(index),
             };
         }
         let Some(index) = chosen else { break };
         remaining[index] -= 1;
-
-        let (category, share) = tracks[index];
-        let week_mins = weekly_target_hours * 60.0 * share as f64 / 100.0;
-        let per_day = ((week_mins / days[index] as f64 / 5.0).round() * 5.0)
-            .max(if week_mins > 0.0 { 5.0 } else { 0.0 });
+        assigned[index] += 1;
+        let (category, _) = tracks[index];
+        let block_mins = category_minutes[index]
+            .get(next_minute[index])
+            .copied()
+            .unwrap_or(0);
+        next_minute[index] += 1;
         conn.execute(
             "INSERT INTO weekly_schedule
                 (day_idx, day_name, category, block_mins, share_pct, focus_plan,
                  suggested_platforms, app_target, proposal_target)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 0, 0)",
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, '[]', 0, 0)",
             params![
                 day_idx as i64,
                 day_name,
                 category,
-                per_day as i64,
-                share,
+                block_mins,
                 schedule_plan_text(category)
             ],
         )?;
     }
+    recompute_schedule_shares(conn)?;
     Ok(())
 }
 
@@ -729,7 +844,7 @@ fn load_week(conn: &Connection, schedule: &[ScheduleDay]) -> rusqlite::Result<Ve
             Some(bucket) => bucket.target_mins += day.block_mins,
             None => buckets.push(WeekBucket {
                 category: day.category.clone(),
-                target_pct: day.share_pct,
+                target_pct: 0,
                 target_mins: day.block_mins,
                 actual_mins: 0,
             }),
@@ -743,6 +858,15 @@ fn load_week(conn: &Connection, schedule: &[ScheduleDay]) -> rusqlite::Result<Ve
             })
             .map(|(_, mins)| *mins)
             .sum();
+    }
+    let target_percentages = largest_remainder_percentages(
+        &buckets
+            .iter()
+            .map(|bucket| bucket.target_mins)
+            .collect::<Vec<_>>(),
+    );
+    for (bucket, target_pct) in buckets.iter_mut().zip(target_percentages) {
+        bucket.target_pct = target_pct;
     }
     Ok(buckets)
 }
@@ -778,6 +902,13 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
     let schedule = load_schedule(conn)?;
     let today_idx = today_index(conn)?;
     let week = load_week(conn, &schedule)?;
+    let weekly_target_hours = conn
+        .query_row(
+            "SELECT weekly_target_hours FROM workspace_profile WHERE id = 1",
+            [],
+            |row| row.get::<_, f64>(0),
+        )
+        .optional()?;
 
     let mut platforms = Vec::new();
     {
@@ -945,6 +1076,7 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
         schedule,
         today_idx,
         week,
+        weekly_target_hours,
     })
 }
 
@@ -1305,24 +1437,46 @@ fn update_platform(
 #[tauri::command]
 fn update_schedule(
     day_idx: i64,
+    category: Option<String>,
     focus_plan: Option<String>,
     block_mins: Option<i64>,
 ) -> Result<Dashboard, String> {
     if !(0..=6).contains(&day_idx) {
         return Err("Day must be between 0 (Mon) and 6 (Sun).".into());
     }
+    let category = match category {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Category cannot be empty.".into());
+            }
+            if !is_schedule_category(trimmed) {
+                return Err(format!("Unknown schedule category: {trimmed}"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    if let Some(mins) = block_mins {
+        if !(0..=1440).contains(&mins) {
+            return Err("Block minutes must be a whole number between 0 and 1440.".into());
+        }
+    }
     let focus_plan = focus_plan.map(|value| value.trim().to_string());
-    let block_mins = block_mins.map(|value| value.clamp(0, 1440));
 
-    with_conn(|conn| {
-        conn.execute(
+    let ready = ensure_ready()?;
+    let conn = open_database(ready)?;
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute(
             "UPDATE weekly_schedule
-             SET focus_plan = COALESCE(?2, focus_plan),
-                 block_mins = COALESCE(?3, block_mins)
+             SET category = COALESCE(?2, category),
+                 focus_plan = COALESCE(?3, focus_plan),
+                 block_mins = COALESCE(?4, block_mins)
              WHERE day_idx = ?1",
-            params![day_idx, focus_plan, block_mins],
+            params![day_idx, category, focus_plan, block_mins],
         )?;
-        load_dashboard(conn)
+        recompute_schedule_shares(tx)?;
+        load_dashboard(tx)
     })
 }
 
@@ -5710,7 +5864,7 @@ mod tests {
         })
         .expect("complete setup");
 
-        update_schedule(0, Some("my own plan".into()), Some(45)).expect("edit day 0");
+        update_schedule(0, None, Some("my own plan".into()), Some(45)).expect("edit day 0");
         save_workspace(&tracks, &[], "EUR", 30.0, &matrix).expect("save the same tracks");
         let schedule = get_dashboard().expect("dashboard").schedule;
         assert_eq!(
@@ -5730,6 +5884,299 @@ mod tests {
             schedule.iter().all(|day| day.focus_plan != "my own plan"),
             "the rebuild replaces the old day text"
         );
+    }
+
+    fn generated_schedule(label: &str, tracks: &[(&str, i64)], hours: f64) -> Vec<ScheduleDay> {
+        let (_dir, conn) = temp_database(label);
+        let focus_areas: Vec<String> = tracks
+            .iter()
+            .map(|(track, _)| (*track).to_string())
+            .collect();
+        let matrix: HashMap<String, i64> = tracks
+            .iter()
+            .map(|(track, share)| ((*track).to_string(), *share))
+            .collect();
+        rebuild_schedule(&conn, &focus_areas, hours, &matrix).expect("rebuild schedule");
+        load_schedule(&conn).expect("load schedule")
+    }
+
+    #[test]
+    fn schedule_percentage_math_uses_largest_remainder_and_handles_zero() {
+        let day_pcts = largest_remainder_percentages(&[165, 290, 200, 165, 165, 165, 165]);
+        assert_eq!(day_pcts, vec![13, 22, 15, 13, 13, 12, 12]);
+        assert_eq!(day_pcts.iter().sum::<i64>(), 100);
+
+        let category_pcts = largest_remainder_percentages(&[830, 290, 200]);
+        assert_eq!(category_pcts, vec![63, 22, 15]);
+        assert_eq!(category_pcts.iter().sum::<i64>(), 100);
+
+        assert_eq!(
+            largest_remainder_percentages(&[0, 0, 0, 0, 0, 0, 0]),
+            vec![0; 7]
+        );
+    }
+
+    #[test]
+    fn generated_schedule_balances_one_two_three_and_four_plus_categories() {
+        let one = generated_schedule("schedule-balance-1", &[("dev", 100)], 22.0);
+        assert_eq!(one.len(), 7);
+        assert!(one.iter().all(|day| day.category == "dev"));
+        assert_eq!(one.iter().map(|day| day.block_mins).sum::<i64>(), 1320);
+        assert!(one.iter().all(|day| (185..=190).contains(&day.block_mins)));
+
+        let two = generated_schedule(
+            "schedule-balance-2",
+            &[("ai-training", 60), ("dev", 40)],
+            30.0,
+        );
+        assert_eq!(
+            two.iter()
+                .filter(|day| day.category == "ai_training")
+                .count(),
+            4
+        );
+        assert_eq!(two.iter().filter(|day| day.category == "dev").count(), 3);
+        assert_eq!(two.iter().map(|day| day.block_mins).sum::<i64>(), 1800);
+        for category in ["ai_training", "dev"] {
+            let blocks: Vec<i64> = two
+                .iter()
+                .filter(|day| day.category == category)
+                .map(|day| day.block_mins)
+                .collect();
+            let max = blocks.iter().max().copied().unwrap_or(0);
+            let min = blocks.iter().min().copied().unwrap_or(0);
+            assert!(max - min <= 5, "{category} days must stay within 5 minutes");
+        }
+
+        let three = generated_schedule(
+            "schedule-balance-3",
+            &[("jobs", 63), ("freelancing", 22), ("dev", 15)],
+            22.0,
+        );
+        let sequence: Vec<&str> = three.iter().map(|day| day.category.as_str()).collect();
+        assert_eq!(
+            sequence,
+            vec![
+                "job_applying",
+                "freelancing",
+                "job_applying",
+                "dev",
+                "job_applying",
+                "freelancing",
+                "job_applying"
+            ],
+            "days must be spread across the week, not piled onto category index 0"
+        );
+        assert_eq!(
+            three
+                .iter()
+                .filter(|day| day.category == "job_applying")
+                .count(),
+            4
+        );
+        assert_eq!(
+            three
+                .iter()
+                .filter(|day| day.category == "job_applying")
+                .map(|day| day.block_mins)
+                .sum::<i64>(),
+            830
+        );
+        assert_eq!(
+            three
+                .iter()
+                .filter(|day| day.category == "freelancing")
+                .map(|day| day.block_mins)
+                .sum::<i64>(),
+            290
+        );
+        assert_eq!(
+            three
+                .iter()
+                .filter(|day| day.category == "dev")
+                .map(|day| day.block_mins)
+                .sum::<i64>(),
+            200
+        );
+        assert_eq!(three.iter().map(|day| day.block_mins).sum::<i64>(), 1320);
+
+        let four = generated_schedule(
+            "schedule-balance-4",
+            &[
+                ("jobs", 40),
+                ("freelancing", 30),
+                ("dev", 20),
+                ("learning", 10),
+            ],
+            22.0,
+        );
+        assert_eq!(
+            four.iter()
+                .filter(|day| day.category == "job_applying")
+                .count(),
+            3
+        );
+        assert_eq!(
+            four.iter()
+                .filter(|day| day.category == "freelancing")
+                .count(),
+            2
+        );
+        assert_eq!(four.iter().filter(|day| day.category == "dev").count(), 1);
+        assert_eq!(
+            four.iter().filter(|day| day.category == "learning").count(),
+            1
+        );
+        assert_eq!(four.iter().map(|day| day.block_mins).sum::<i64>(), 1320);
+        assert!(four.iter().all(|day| day.block_mins <= 270));
+
+        let five = generated_schedule(
+            "schedule-balance-5",
+            &[
+                ("jobs", 20),
+                ("freelancing", 20),
+                ("dev", 20),
+                ("learning", 20),
+                ("bug-bounty", 20),
+            ],
+            22.1,
+        );
+        assert_eq!(five.len(), 7);
+        assert_eq!(
+            five.iter()
+                .filter(|day| day.category == "job_applying")
+                .count(),
+            2
+        );
+        assert_eq!(
+            five.iter()
+                .filter(|day| day.category == "freelancing")
+                .count(),
+            2
+        );
+        assert_eq!(five.iter().filter(|day| day.category == "dev").count(), 1);
+        assert_eq!(
+            five.iter().filter(|day| day.category == "learning").count(),
+            1
+        );
+        assert_eq!(
+            five.iter()
+                .filter(|day| day.category == "bug_bounty")
+                .count(),
+            1
+        );
+        let five_total: i64 = five.iter().map(|day| day.block_mins).sum();
+        assert!((five_total - 1326).abs() <= 5);
+        assert!(five.iter().all(|day| day.block_mins <= 270));
+    }
+
+    #[test]
+    fn update_schedule_recomputes_category_shares_after_block_and_category_edits() {
+        let (_guard, _dir) = shared_data_dir();
+        let _ = begin_workspace_setup().expect("begin setup");
+        let tracks = vec![
+            "jobs".to_string(),
+            "freelancing".to_string(),
+            "dev".to_string(),
+        ];
+        let matrix = HashMap::from([
+            ("jobs".to_string(), 63),
+            ("freelancing".to_string(), 22),
+            ("dev".to_string(), 15),
+        ]);
+        complete_onboarding(OnboardingPayload {
+            focus_areas: Some(tracks),
+            sites: Some(Vec::new()),
+            workspace_currency: Some("USD".into()),
+            weekly_target_hours: Some(22.0),
+            energy_matrix: Some(matrix),
+            ..OnboardingPayload::default()
+        })
+        .expect("complete setup");
+
+        let dashboard = get_dashboard().expect("dashboard");
+        assert_eq!(dashboard.weekly_target_hours, Some(22.0));
+        assert_eq!(
+            dashboard
+                .schedule
+                .iter()
+                .map(|day| day.block_mins)
+                .sum::<i64>(),
+            1320
+        );
+        for day in dashboard
+            .schedule
+            .iter()
+            .filter(|day| day.category == "job_applying")
+        {
+            assert_eq!(day.share_pct, 63);
+        }
+
+        let edited = update_schedule(0, None, None, Some(500)).expect("update block minutes");
+        let job_bucket = edited
+            .week
+            .iter()
+            .find(|bucket| bucket.category == "job_applying")
+            .expect("job bucket");
+        assert_eq!(job_bucket.target_mins, 1120);
+        assert_eq!(job_bucket.target_pct, 70);
+        assert!(edited
+            .schedule
+            .iter()
+            .filter(|day| day.category == "job_applying")
+            .all(|day| day.share_pct == 70));
+        assert!(edited
+            .schedule
+            .iter()
+            .filter(|day| day.category == "freelancing")
+            .all(|day| day.share_pct == 18));
+        assert!(edited
+            .schedule
+            .iter()
+            .filter(|day| day.category == "dev")
+            .all(|day| day.share_pct == 12));
+
+        let reassigned = update_schedule(
+            0,
+            Some("learning".into()),
+            Some("Learning sprint".into()),
+            Some(480),
+        )
+        .expect("reassign category");
+        assert_eq!(reassigned.schedule[0].category, "learning");
+        assert_eq!(reassigned.schedule[0].focus_plan, "Learning sprint");
+        assert_eq!(reassigned.schedule[0].block_mins, 480);
+        assert_eq!(reassigned.schedule[0].share_pct, 30);
+        assert!(reassigned
+            .schedule
+            .iter()
+            .filter(|day| day.category == "job_applying")
+            .all(|day| day.share_pct == 39));
+        assert!(reassigned
+            .schedule
+            .iter()
+            .filter(|day| day.category == "freelancing")
+            .all(|day| day.share_pct == 18));
+        assert!(reassigned
+            .schedule
+            .iter()
+            .filter(|day| day.category == "dev")
+            .all(|day| day.share_pct == 13));
+        let learning_bucket = reassigned
+            .week
+            .iter()
+            .find(|bucket| bucket.category == "learning")
+            .expect("learning bucket");
+        assert_eq!(learning_bucket.target_mins, 480);
+        assert_eq!(learning_bucket.target_pct, 30);
+
+        assert!(update_schedule(0, Some("bogus".into()), None, None).is_err());
+        assert!(update_schedule(0, None, None, Some(-10)).is_err());
+        assert!(update_schedule(0, None, None, Some(1441)).is_err());
+        let unchanged = get_dashboard().expect("dashboard after rejected edits");
+        assert_eq!(unchanged.schedule[0].category, "learning");
+        assert_eq!(unchanged.schedule[0].block_mins, 480);
+        assert_eq!(unchanged.schedule[0].focus_plan, "Learning sprint");
     }
 
     #[test]
@@ -6152,7 +6599,8 @@ mod tests {
             Some("waiting on review")
         );
 
-        let scheduled = update_schedule(0, Some("my own plan".into()), Some(60)).expect("schedule");
+        let scheduled =
+            update_schedule(0, None, Some("my own plan".into()), Some(60)).expect("schedule");
         assert_eq!(scheduled.schedule[0].focus_plan, "my own plan");
         assert_eq!(scheduled.schedule[0].block_mins, 60);
 

@@ -50,8 +50,12 @@ export const api = {
   updatePlatform: (platformId: string, status: string | null, nextAction: string | null, blocker: string | null = null) =>
     invoke<Dashboard>("update_platform", { platformId, status, nextAction, blocker }),
 
-  updateSchedule: (dayIdx: number, focusPlan: string | null, blockMins: number | null) =>
-    invoke<Dashboard>("update_schedule", { dayIdx, focusPlan, blockMins }),
+  updateSchedule: (
+    dayIdx: number,
+    category: string | null,
+    focusPlan: string | null,
+    blockMins: number | null
+  ) => invoke<Dashboard>("update_schedule", { dayIdx, category, focusPlan, blockMins }),
 
   listNotes: (query: string | null, noteType: string | null, limit = 50) =>
     invoke<Note[]>("list_notes", { query, noteType, limit }),

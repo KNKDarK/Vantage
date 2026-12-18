@@ -80,6 +80,7 @@ export type Dashboard = {
   schedule: ScheduleDay[];
   todayIdx: number;
   week: WeekBucket[];
+  weeklyTargetHours?: number | null;
 };
 
 export type StartupStatus = {

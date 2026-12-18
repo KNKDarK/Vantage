@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { balanceMatrix, setTrackShare } from "../lib/workspaceSetup";
 import { CATEGORIES, normalizeUrl, siteIdFromUrl, siteNameFromUrl } from "../lib/sites";
 import { isValidTimezone } from "../lib/format";
+import { formatMinorDecimal, parseMinorUnits } from "../lib/money";
 import type { EnergyMatrix, SiteCategory, WorkspaceCurrency, WorkspaceSite, WorkspaceState } from "../lib/types";
 import Ambient from "./Ambient";
 
@@ -34,7 +35,7 @@ export default function WorkspaceSetup({ initial, operatorName, initialTimezone,
   const [siteName, setSiteName] = useState("");
   const [siteUrl, setSiteUrl] = useState("");
   const [siteCategory, setSiteCategory] = useState<SiteCategory>("freelancing");
-  const [targetRate, setTargetRate] = useState(0);
+  const [targetRate, setTargetRate] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -58,18 +59,19 @@ export default function WorkspaceSetup({ initial, operatorName, initialTimezone,
   function addRig(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const normalizedUrl = normalizeUrl(siteUrl);
-    const normalizedRate = Number(targetRate);
+    const rawRate = targetRate.trim();
+    const rateMinor = rawRate === "" ? 0 : parseMinorUnits(rawRate);
     if (!normalizedUrl) {
       setError("Enter a valid site address, such as example.com.");
+      return;
+    }
+    if (rateMinor === null || rateMinor < 0 || rateMinor > 100_000_000) {
+      setError("Target rate must be a plain decimal between 0 and 1,000,000.");
       return;
     }
     const id = siteIdFromUrl(normalizedUrl);
     if (sites.some((site) => site.id === id)) {
       setError("That site is already in your rig list.");
-      return;
-    }
-    if (!Number.isFinite(normalizedRate) || normalizedRate < 0 || normalizedRate > 1_000_000) {
-      setError("Target rate must be between 0 and 1,000,000.");
       return;
     }
     setSites((current) => [...current, {
@@ -80,11 +82,11 @@ export default function WorkspaceSetup({ initial, operatorName, initialTimezone,
       role: "work",
       board: true,
       custom: true,
-      targetRate: normalizedRate,
+      targetRateMinor: rateMinor,
     }]);
     setSiteName("");
     setSiteUrl("");
-    setTargetRate(0);
+    setTargetRate("");
     setError(null);
   }
 
@@ -220,14 +222,14 @@ export default function WorkspaceSetup({ initial, operatorName, initialTimezone,
                   <label className="font-mono text-[9px] text-slate-500">CATEGORY<select value={siteCategory} onChange={(event) => setSiteCategory(event.target.value as SiteCategory)}
                     className="mt-1 block w-full border border-white/10 bg-[#0B111B] px-2 py-2 text-[11px] text-slate-100">{selectedCategories.map((category) => <option key={category.id} value={category.id}>{category.label}</option>)}</select></label>
                   <label className="font-mono text-[9px] text-slate-500">TARGET RATE / HOUR ({currency})<input type="number" min={0} max={1000000} step={0.01} value={targetRate}
-                    onChange={(event) => setTargetRate(Number(event.target.value))} className="mt-1 block w-full border border-white/10 bg-black/40 px-2 py-2 text-[11px] text-slate-100" /></label>
+                    onChange={(event) => setTargetRate(event.target.value)} className="mt-1 block w-full border border-white/10 bg-black/40 px-2 py-2 text-[11px] text-slate-100" /></label>
                 </div>
                 <button type="submit" className="mt-3 border border-cyan-300/30 px-3 py-2 font-mono text-[10px] text-cyan-100 hover:border-cyan-200/60">+ REGISTER RIG</button>
               </form>
               {sites.length > 0 && <ul className="space-y-2" aria-label="Registered workspace rigs">
                 {sites.map((site) => <li key={site.id} className="flex items-center justify-between gap-3 border border-white/10 px-3 py-2">
                   <div className="min-w-0"><span className="block truncate font-display text-sm text-white">{site.name}</span><span className="font-mono text-[9px] uppercase text-slate-500">{site.category} · {site.url}</span></div>
-                  <div className="flex shrink-0 items-center gap-3"><span className="font-mono text-[10px] text-[#10B981]">{site.targetRate} {currency}/h</span><button type="button" aria-label={`Remove ${site.name}`} onClick={() => setSites((current) => current.filter((item) => item.id !== site.id))} className="font-mono text-xs text-slate-500 hover:text-rose-300">REMOVE</button></div>
+                  <div className="flex shrink-0 items-center gap-3"><span className="font-mono text-[10px] text-[#10B981]">{formatMinorDecimal(site.targetRateMinor)} {currency}/h</span><button type="button" aria-label={`Remove ${site.name}`} onClick={() => setSites((current) => current.filter((item) => item.id !== site.id))} className="font-mono text-xs text-slate-500 hover:text-rose-300">REMOVE</button></div>
                 </li>)}
               </ul>}
             </div>}

@@ -11,6 +11,12 @@ export type PlatformRate = {
   nextAction: string | null;
   blocker: string | null;
   totalMins: number;
+  /** Exact integer minor units (USD cents / INR paise) from the Rust IPC. */
+  totalUsdCents: number;
+  totalInrPaise: number;
+  usdCentsPerHr: number;
+  inrPaisePerHr: number;
+  /** Legacy display-only decimal views derived from the integer fields above. */
   totalUsd: number;
   totalInr: number;
   usdPerHr: number;
@@ -30,6 +36,13 @@ export type Note = {
 };
 
 export type Kpis = {
+  /** Exact integer minor units; the UI and exports use these directly. */
+  totalUsdCents: number;
+  totalInrPaise: number;
+  usdCentsPerHr: number;
+  inrPaisePerHr: number;
+  blendedInrPaisePerHr: number;
+  /** Legacy display-only decimal views derived from the integers above. */
   totalUsd: number;
   totalInr: number;
   totalMins: number;
@@ -154,7 +167,7 @@ export type UserPreferences = {
   dateFormat?: string;
   notificationEnabled?: boolean;
   focusSessionMins?: number;
-  monthlyEarningsTarget?: number;
+  monthlyEarningsTargetMinor?: number;
 };
 
 export type SiteCategory = "ai-training" | "freelancing" | "jobs" | "bug-bounty" | "learning" | "dev" | "general";
@@ -169,7 +182,8 @@ export type WorkspaceSite = {
   role: SiteRole;
   board: boolean;
   custom: boolean;
-  targetRate: number;
+  /** Integer minor units per hour in the workspace currency. */
+  targetRateMinor: number;
 };
 export type WorkspaceState = {
   onboarded: boolean;
@@ -272,7 +286,7 @@ export type ExportPreferences = {
   dateFormat: string;
   notificationEnabled: boolean;
   focusSessionMins: number;
-  monthlyEarningsTarget: number;
+  monthlyEarningsTargetMinor: number;
   operatorPinSalt: string | null;
   operatorPinVerifier: string | null;
 };
@@ -305,7 +319,7 @@ export type ExportWorkspaceSite = {
   board: boolean;
   custom: boolean;
   createdAt: string;
-  targetRate: number;
+  targetRateMinor: number;
 };
 
 export type ExportAppMeta = { key: string; value: string };
@@ -331,8 +345,8 @@ export type ExportPayout = {
   id: number;
   platformId: string | null;
   paidAt: string;
-  amountUsd: number;
-  settledInr: number | null;
+  amountUsdCents: number;
+  settledInrPaise: number | null;
 };
 
 export type ExportPipelineLog = {
@@ -348,7 +362,7 @@ export type ExportDailyTarget = {
 
 export type JsonExportDocument = {
   app: "Vantage";
-  schemaVersion: 1;
+  schemaVersion: 2;
   exportedAt: string;
   preferences: ExportPreferences | null;
   operatorState: ExportOperatorState | null;

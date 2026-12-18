@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Dashboard, PlatformRate } from "../lib/types";
-import { mins, relTime, titleCase, usd } from "../lib/format";
+import { mins, relTime, titleCase } from "../lib/format";
+import { formatMinorUnits } from "../lib/money";
 import { EmptyState, ResizablePanel } from "./ui";
 
 type Props = {
@@ -229,7 +230,7 @@ export default function PlatformBoard({
                   ) : row.unbilledMins > 0 ? (
                     <span className="text-amber-300">{mins(row.unbilledMins)} unbilled</span>
                   ) : (
-                    <span>{row.usdPerHr > 0 ? `${usd(row.usdPerHr)}/hr` : "no yield yet"}</span>
+                    <span>{row.usdCentsPerHr > 0 ? `${formatMinorUnits(row.usdCentsPerHr, "USD")}/hr` : "no yield yet"}</span>
                   )}
                 </div>
                 <div className="flex items-center gap-2">

@@ -230,7 +230,7 @@ export default function App() {
         dateFormat: "auto",
         notificationEnabled: false,
         focusSessionMins: 25,
-        monthlyEarningsTarget: 0,
+        monthlyEarningsTargetMinor: 0,
       });
       setWorkspace((prev) => prev ?? { onboarded: false, focusAreas: [], sites: [], currency: "USD", weeklyTargetHours: 22, energyMatrix: {} });
       notify(`Startup state could not be loaded. ${errorText(err)}`, "err");

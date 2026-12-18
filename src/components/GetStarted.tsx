@@ -133,7 +133,7 @@ export default function GetStarted({ initial, defaultCurrency, onDone }: Props) 
         role: customRole,
         board: customBoard && customRole !== "distraction",
         custom: true,
-        targetRate: 0,
+        targetRateMinor: 0,
       })
     );
     setCustomUrl("");

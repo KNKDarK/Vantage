@@ -1,6 +1,7 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import type { Dashboard, Note, NoteFilter } from "../lib/types";
-import { inr, mins, relTime, titleCase, usd } from "../lib/format";
+import { mins, relTime, titleCase } from "../lib/format";
+import { formatMinorUnits } from "../lib/money";
 import { EmptyState, ResizablePanel } from "./ui";
 import Markdown from "./Markdown";
 import { Sparkles, Spinner, X } from "./icons";
@@ -141,7 +142,7 @@ export default function NotesTimeline({
           <div className="border-l-2 border-emerald-400 bg-black/60 p-2.5">
             <span className="font-mono font-bold uppercase text-emerald-300">LOOT CONFIRMED:</span>{" "}
             <span className="text-slate-200">
-              {maskMoney(usd(dashboard.kpis.totalUsd))} ({maskMoney(inr(dashboard.kpis.totalInr))}) settled across{" "}
+              {maskMoney(formatMinorUnits(dashboard.kpis.totalUsdCents, "USD"))} ({maskMoney(formatMinorUnits(dashboard.kpis.totalInrPaise, "INR"))}) settled across{" "}
               {dashboard.kpis.activePlatforms} active rigs. {mins(dashboard.kpis.totalMins)} tracked,{" "}
               {mins(dashboard.kpis.unbilledMins)} unbilled.
             </span>

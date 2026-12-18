@@ -40,6 +40,11 @@ struct PlatformRate {
     next_action: Option<String>,
     blocker: Option<String>,
     total_mins: i64,
+    /// Exact integer minor units; display-only `totalUsd`/`totalInr` are derived from these.
+    total_usd_cents: i64,
+    total_inr_paise: i64,
+    usd_cents_per_hr: i64,
+    inr_paise_per_hr: i64,
     total_usd: f64,
     total_inr: f64,
     usd_per_hr: f64,
@@ -63,6 +68,13 @@ struct Note {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Kpis {
+    /// Exact integer minor units; the UI and exports use these directly.
+    total_usd_cents: i64,
+    total_inr_paise: i64,
+    usd_cents_per_hr: i64,
+    inr_paise_per_hr: i64,
+    blended_inr_paise_per_hr: i64,
+    /// Legacy display-only decimal views derived from the integers above.
     total_usd: f64,
     total_inr: f64,
     total_mins: i64,
@@ -383,19 +395,42 @@ fn map_note(row: &Row) -> rusqlite::Result<Note> {
     })
 }
 
+/// Converts exact minor units to a decimal float at the display boundary only.
+fn minor_units_to_display(value: i64) -> f64 {
+    value as f64 / 100.0
+}
+
+/// Integer-scaled minor units per hour, rounded half-up once at the rate boundary.
+fn minor_units_per_hour(total_minor: i64, total_mins: i64) -> i64 {
+    if total_mins <= 0 {
+        return 0;
+    }
+    let scaled = (total_minor as i128 * 60 + total_mins as i128 / 2) / total_mins as i128;
+    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
 fn map_platform(row: &Row) -> rusqlite::Result<PlatformRate> {
+    let total_mins: i64 = row.get("total_mins")?;
+    let total_usd_cents: i64 = row.get("total_usd_cents")?;
+    let total_inr_paise: i64 = row.get("total_inr_paise")?;
+    let usd_cents_per_hr: i64 = row.get("usd_cents_per_hr")?;
+    let inr_paise_per_hr: i64 = row.get("inr_paise_per_hr")?;
     Ok(PlatformRate {
-        platform_id: row.get(0)?,
-        status: row.get(1)?,
-        last_checked_at: row.get(2)?,
-        next_action: row.get(3)?,
-        blocker: None,
-        total_mins: row.get(4)?,
-        total_usd: row.get(5)?,
-        total_inr: row.get(6)?,
-        usd_per_hr: row.get(7)?,
-        inr_per_hr: row.get(8)?,
-        unbilled_mins: row.get(9)?,
+        platform_id: row.get("platform_id")?,
+        status: row.get("status")?,
+        last_checked_at: row.get("last_checked_at")?,
+        next_action: row.get("next_action")?,
+        blocker: None, // attached from platforms below; the view deliberately omits it
+        total_mins,
+        total_usd_cents,
+        total_inr_paise,
+        usd_cents_per_hr,
+        inr_paise_per_hr,
+        total_usd: minor_units_to_display(total_usd_cents),
+        total_inr: minor_units_to_display(total_inr_paise),
+        usd_per_hr: minor_units_to_display(usd_cents_per_hr),
+        inr_per_hr: minor_units_to_display(inr_paise_per_hr),
+        unbilled_mins: row.get("unbilled_mins")?,
     })
 }
 
@@ -747,8 +782,8 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
     let mut platforms = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT platform_id, status, last_checked_at, next_action, total_mins, total_usd,
-                    total_inr, usd_per_hr, inr_per_hr, unbilled_mins
+            "SELECT platform_id, status, last_checked_at, next_action, total_mins, total_usd_cents,
+                    total_inr_paise, usd_cents_per_hr, inr_paise_per_hr, unbilled_mins
              FROM platform_rates
              ORDER BY CASE status
                         WHEN 'active' THEN 0
@@ -829,15 +864,21 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
         })
         .collect();
 
-    let total_usd: f64 = platforms.iter().map(|p| p.total_usd).sum();
-    let total_inr: f64 = platforms.iter().map(|p| p.total_inr).sum();
-    let total_mins: i64 = platforms.iter().map(|p| p.total_mins).sum();
-    let unbilled_mins: i64 = platforms.iter().map(|p| p.unbilled_mins).sum();
-    let blended_inr_per_hr = if total_mins > 0 {
-        total_inr / (total_mins as f64 / 60.0)
-    } else {
-        0.0
-    };
+    let total_usd_cents = platforms
+        .iter()
+        .fold(0_i64, |sum, p| sum.saturating_add(p.total_usd_cents));
+    let total_inr_paise = platforms
+        .iter()
+        .fold(0_i64, |sum, p| sum.saturating_add(p.total_inr_paise));
+    let total_mins = platforms
+        .iter()
+        .fold(0_i64, |sum, p| sum.saturating_add(p.total_mins));
+    let unbilled_mins = platforms
+        .iter()
+        .fold(0_i64, |sum, p| sum.saturating_add(p.unbilled_mins));
+    // Integer-scaled payout / hours, rounded half-up once at the rate boundary.
+    let usd_cents_per_hr = minor_units_per_hour(total_usd_cents, total_mins);
+    let inr_paise_per_hr = minor_units_per_hour(total_inr_paise, total_mins);
     let active_platforms = platforms.iter().filter(|p| p.status == "active").count() as i64;
 
     let mut notes = Vec::new();
@@ -886,10 +927,15 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
         today,
         pipeline,
         kpis: Kpis {
-            total_usd,
-            total_inr,
+            total_usd_cents,
+            total_inr_paise,
+            usd_cents_per_hr,
+            inr_paise_per_hr,
+            blended_inr_paise_per_hr: inr_paise_per_hr,
+            total_usd: minor_units_to_display(total_usd_cents),
+            total_inr: minor_units_to_display(total_inr_paise),
             total_mins,
-            blended_inr_per_hr,
+            blended_inr_per_hr: minor_units_to_display(inr_paise_per_hr),
             unbilled_mins,
             active_platforms,
         },
@@ -1105,17 +1151,64 @@ fn log_work(
     })
 }
 
+/// Parses a plain decimal string into integer minor units without ever using f64.
+/// Rejects signs, exponents, NaN/Infinity text, grouping separators, whitespace,
+/// and more than two fractional digits.
 #[tauri::command]
-fn record_payout(platform_id: String, usd: f64, inr: Option<f64>) -> Result<Dashboard, String> {
+fn parse_minor_units(value: &str) -> Result<i64, String> {
+    let invalid = || {
+        "Enter a plain decimal amount (digits and at most two fractional digits). \
+         Scientific notation, signs, NaN and Infinity are not accepted."
+            .to_string()
+    };
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, fraction)) if !fraction.is_empty() && fraction.len() <= 2 => (whole, fraction),
+        Some(_) => return Err(invalid()),
+        None => (value, ""),
+    };
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let units = whole.parse::<i64>().map_err(|_| "Amount is too large.")?;
+    let fraction = if fraction.len() == 1 {
+        fraction.parse::<i64>().unwrap_or(0) * 10
+    } else if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i64>().map_err(|_| invalid())?
+    };
+    units
+        .checked_mul(100)
+        .and_then(|units| units.checked_add(fraction))
+        .ok_or_else(|| "Amount is too large.".into())
+}
+
+fn format_minor_units(value: i64) -> String {
+    let sign = if value < 0 { "-" } else { "" };
+    let absolute = value.unsigned_abs();
+    format!("{sign}{}.{:02}", absolute / 100, absolute % 100)
+}
+
+#[tauri::command]
+fn record_payout(
+    platform_id: String,
+    usd: String,
+    inr: Option<String>,
+) -> Result<Dashboard, String> {
     let pid = platform_id.trim().to_lowercase();
     if pid.is_empty() {
         return Err("Pick a platform before recording a payout.".into());
     }
-    if !usd.is_finite() || usd <= 0.0 {
+    let usd_cents = parse_minor_units(&usd)?;
+    if usd_cents <= 0 {
         return Err("Payout amount must be greater than zero.".into());
     }
-    if let Some(value) = inr {
-        if !value.is_finite() || value < 0.0 {
+    let inr_paise = inr.as_deref().map(parse_minor_units).transpose()?;
+    if let Some(value) = inr_paise {
+        if value < 0 {
             return Err("Settled INR must be a valid non-negative number.".into());
         }
     }
@@ -1129,22 +1222,23 @@ fn record_payout(platform_id: String, usd: f64, inr: Option<f64>) -> Result<Dash
         )?;
         tx.execute(
             &format!(
-                "INSERT INTO payouts (platform_id, paid_at, amount_usd, settled_inr)
+                "INSERT INTO payouts (platform_id, paid_at, amount_usd_cents, settled_inr_paise)
                  VALUES (?1, {}, ?2, ?3)",
                 now_sql()
             ),
-            params![pid, usd, inr],
+            params![pid, usd_cents, inr_paise],
         )?;
 
-        let landed = inr
-            .map(|value| format!(" ({value:.2} INR landed)"))
+        let usd_text = format_minor_units(usd_cents);
+        let landed = inr_paise
+            .map(|value| format!(" ({} INR landed)", format_minor_units(value)))
             .unwrap_or_default();
         insert_note(
             tx,
             "auto_milestone",
             "payout_ledger",
-            &format!("Payout recorded: ${usd:.2} from {pid}"),
-            &format!("Recorded payout of **${usd:.2}**{landed} from `{pid}`."),
+            &format!("Payout recorded: ${usd_text} from {pid}"),
+            &format!("Recorded payout of **${usd_text}**{landed} from `{pid}`."),
             Some(&pid),
             None,
         )?;
@@ -2902,7 +2996,7 @@ struct UserPreferences {
     date_format: String,
     notification_enabled: bool,
     focus_session_mins: i64,
-    monthly_earnings_target: f64,
+    monthly_earnings_target_minor: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -2957,7 +3051,7 @@ struct WorkspaceSite {
     board: bool,
     custom: bool,
     #[serde(default)]
-    target_rate: f64,
+    target_rate_minor: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -3332,7 +3426,7 @@ fn query_preferences(conn: &Connection) -> rusqlite::Result<UserPreferences> {
     conn.query_row(
         "SELECT currency, timezone, sound_enabled, theme, week_start_day, productivity_goal_hours,
                 preferred_categories, preferred_platforms, onboarding_completed,
-                display_name, language, country, date_format, notification_enabled, focus_session_mins, monthly_earnings_target
+                display_name, language, country, date_format, notification_enabled, focus_session_mins, monthly_earnings_target_minor
          FROM user_preferences WHERE id = 1",
         [],
         |row| {
@@ -3354,7 +3448,7 @@ fn query_preferences(conn: &Connection) -> rusqlite::Result<UserPreferences> {
                 date_format: row.get(12)?,
                 notification_enabled: row.get::<_, i64>(13)? != 0,
                 focus_session_mins: row.get(14)?,
-                monthly_earnings_target: row.get(15)?,
+                monthly_earnings_target_minor: row.get(15)?,
             })
         },
     )
@@ -3594,7 +3688,7 @@ fn update_preferences(
     date_format: Option<String>,
     notification_enabled: Option<bool>,
     focus_session_mins: Option<i64>,
-    monthly_earnings_target: Option<f64>,
+    monthly_earnings_target_minor: Option<i64>,
 ) -> Result<UserPreferences, String> {
     let norm_curr = currency.as_deref().map(normalize_currency).transpose()?;
     let norm_tz = timezone.as_deref().map(normalize_timezone).transpose()?;
@@ -3678,13 +3772,10 @@ fn update_preferences(
             let v = v.clamp(5, 240);
             tx.execute("UPDATE user_preferences SET focus_session_mins = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
         }
-        if let Some(v) = monthly_earnings_target {
-            let v = if v.is_finite() && v >= 0.0 {
-                v.min(1_000_000.0)
-            } else {
-                0.0
-            };
-            tx.execute("UPDATE user_preferences SET monthly_earnings_target = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
+        if let Some(v) = monthly_earnings_target_minor {
+            // 1,000,000.00 in minor units; negative amounts are never valid.
+            let v = v.clamp(0, 100_000_000);
+            tx.execute("UPDATE user_preferences SET monthly_earnings_target_minor = ?1, updated_at = datetime('now') WHERE id = 1", params![v])?;
         }
         query_preferences(tx)
     })
@@ -3727,8 +3818,7 @@ fn validate_workspace(focus_areas: &[String], sites: &[WorkspaceSite]) -> Result
             || !categories.contains(&site.category.as_str())
             || !matches!(site.role.as_str(), "work" | "learn" | "distraction")
             || (site.role == "distraction" && site.board)
-            || !site.target_rate.is_finite()
-            || !(0.0..=1_000_000.0).contains(&site.target_rate)
+            || !(0..=100_000_000).contains(&site.target_rate_minor)
         {
             return Err("Workspace contains an invalid website selection.".into());
         }
@@ -3759,7 +3849,7 @@ fn query_workspace(conn: &Connection) -> rusqlite::Result<WorkspaceState> {
     let focus_areas = serde_json::from_str(&focus_json).unwrap_or_default();
     let energy_matrix = serde_json::from_str(&matrix_json).unwrap_or_default();
     let mut stmt = conn.prepare(
-        "SELECT id, name, url, category, role, board, custom, target_rate
+        "SELECT id, name, url, category, role, board, custom, target_rate_minor
          FROM workspace_sites ORDER BY rowid",
     )?;
     let sites = stmt
@@ -3772,7 +3862,7 @@ fn query_workspace(conn: &Connection) -> rusqlite::Result<WorkspaceState> {
                 role: row.get(4)?,
                 board: row.get::<_, i64>(5)? != 0,
                 custom: row.get::<_, i64>(6)? != 0,
-                target_rate: row.get(7)?,
+                target_rate_minor: row.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3830,7 +3920,7 @@ fn save_workspace(
         tx.execute("DELETE FROM workspace_sites", [])?;
         for site in sites {
             tx.execute(
-                "INSERT INTO workspace_sites (id, name, url, category, role, board, custom, target_rate)
+                "INSERT INTO workspace_sites (id, name, url, category, role, board, custom, target_rate_minor)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     site.id,
@@ -3840,7 +3930,7 @@ fn save_workspace(
                     site.role,
                     if site.board { 1 } else { 0 },
                     if site.custom { 1 } else { 0 },
-                    site.target_rate
+                    site.target_rate_minor
                 ],
             )?;
             // Register board rigs as platforms so the board/earnings show only what the user picked.
@@ -4460,7 +4550,7 @@ fn unix_stamp() -> u64 {
         .unwrap_or(0)
 }
 
-const EXPORT_SCHEMA_VERSION: i64 = 1;
+const EXPORT_SCHEMA_VERSION: i64 = 2;
 
 fn export_timestamp() -> String {
     let secs = unix_stamp() as i64;
@@ -4491,7 +4581,7 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
             "SELECT id, currency, timezone, sound_enabled, updated_at, theme, week_start_day,
                     productivity_goal_hours, preferred_categories, preferred_platforms,
                     onboarding_completed, display_name, language, country, date_format,
-                    notification_enabled, focus_session_mins, monthly_earnings_target,
+                    notification_enabled, focus_session_mins, monthly_earnings_target_minor,
                     operator_pin_salt, operator_pin_verifier
              FROM user_preferences WHERE id = 1",
             [],
@@ -4516,7 +4606,7 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
                     "dateFormat": r.get::<_, String>(14)?,
                     "notificationEnabled": r.get::<_, i64>(15)? != 0,
                     "focusSessionMins": r.get::<_, i64>(16)?,
-                    "monthlyEarningsTarget": r.get::<_, f64>(17)?,
+                    "monthlyEarningsTargetMinor": r.get::<_, i64>(17)?,
                     "operatorPinSalt": r.get::<_, Option<String>>(18)?,
                     "operatorPinVerifier": r.get::<_, Option<String>>(19)?,
                 }))
@@ -4577,7 +4667,7 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
     let workspace_sites = {
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, url, category, role, board, custom, created_at, target_rate
+                "SELECT id, name, url, category, role, board, custom, created_at, target_rate_minor
                  FROM workspace_sites ORDER BY rowid",
             )
             .map_err(|e| e.to_string())?;
@@ -4592,7 +4682,7 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
                     "board": r.get::<_, i64>(5)? != 0,
                     "custom": r.get::<_, i64>(6)? != 0,
                     "createdAt": r.get::<_, String>(7)?,
-                    "targetRate": r.get::<_, f64>(8)?,
+                    "targetRateMinor": r.get::<_, i64>(8)?,
                 }))
             })
             .map_err(|e| e.to_string())?;
@@ -4658,7 +4748,7 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
     let payouts = {
         let mut stmt = conn
             .prepare(
-                "SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id",
+                "SELECT id, platform_id, paid_at, amount_usd_cents, settled_inr_paise FROM payouts ORDER BY id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -4667,8 +4757,8 @@ fn export_json_to_path(conn: &Connection, dest: &Path) -> Result<ExportReport, S
                     "id": r.get::<_, i64>(0)?,
                     "platformId": r.get::<_, Option<String>>(1)?,
                     "paidAt": r.get::<_, String>(2)?,
-                    "amountUsd": r.get::<_, f64>(3)?,
-                    "settledInr": r.get::<_, Option<f64>>(4)?,
+                    "amountUsdCents": r.get::<_, i64>(3)?,
+                    "settledInrPaise": r.get::<_, Option<i64>>(4)?,
                 }))
             })
             .map_err(|e| e.to_string())?;
@@ -4781,8 +4871,8 @@ fn export_csv_to_dir(conn: &Connection, dir: &Path) -> Result<CsvExportReport, S
         ),
         (
             "payouts.csv",
-            "SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id",
-            &["id", "platform_id", "paid_at", "amount_usd", "settled_inr"],
+            "SELECT id, platform_id, paid_at, amount_usd_cents, settled_inr_paise FROM payouts ORDER BY id",
+            &["id", "platform_id", "paid_at", "amount_usd_cents", "settled_inr_paise"],
         ),
         (
             "pipeline_logs.csv",
@@ -4816,8 +4906,8 @@ fn export_csv_to_dir(conn: &Connection, dir: &Path) -> Result<CsvExportReport, S
         ),
         (
             "user_preferences.csv",
-            "SELECT id, currency, timezone, sound_enabled, updated_at, theme, week_start_day, productivity_goal_hours, preferred_categories, preferred_platforms, onboarding_completed, display_name, language, country, date_format, notification_enabled, focus_session_mins, monthly_earnings_target, operator_pin_salt, operator_pin_verifier FROM user_preferences ORDER BY id",
-            &["id", "currency", "timezone", "sound_enabled", "updated_at", "theme", "week_start_day", "productivity_goal_hours", "preferred_categories", "preferred_platforms", "onboarding_completed", "display_name", "language", "country", "date_format", "notification_enabled", "focus_session_mins", "monthly_earnings_target", "operator_pin_salt", "operator_pin_verifier"],
+            "SELECT id, currency, timezone, sound_enabled, updated_at, theme, week_start_day, productivity_goal_hours, preferred_categories, preferred_platforms, onboarding_completed, display_name, language, country, date_format, notification_enabled, focus_session_mins, monthly_earnings_target_minor, operator_pin_salt, operator_pin_verifier FROM user_preferences ORDER BY id",
+            &["id", "currency", "timezone", "sound_enabled", "updated_at", "theme", "week_start_day", "productivity_goal_hours", "preferred_categories", "preferred_platforms", "onboarding_completed", "display_name", "language", "country", "date_format", "notification_enabled", "focus_session_mins", "monthly_earnings_target_minor", "operator_pin_salt", "operator_pin_verifier"],
         ),
         (
             "workspace_profile.csv",
@@ -4826,8 +4916,8 @@ fn export_csv_to_dir(conn: &Connection, dir: &Path) -> Result<CsvExportReport, S
         ),
         (
             "workspace_sites.csv",
-            "SELECT id, name, url, category, role, board, custom, created_at, target_rate FROM workspace_sites ORDER BY rowid",
-            &["id", "name", "url", "category", "role", "board", "custom", "created_at", "target_rate"],
+            "SELECT id, name, url, category, role, board, custom, created_at, target_rate_minor FROM workspace_sites ORDER BY rowid",
+            &["id", "name", "url", "category", "role", "board", "custom", "created_at", "target_rate_minor"],
         ),
         (
             "app_meta.csv",
@@ -6032,7 +6122,9 @@ mod tests {
             30
         );
 
-        let paid = record_payout("outlier".into(), 10.0, Some(830.0)).expect("record payout");
+        let paid = record_payout("outlier".into(), "10.00".into(), Some("830.00".into()))
+            .expect("record payout");
+        assert_eq!(paid.kpis.total_usd_cents, 1000);
         assert!((paid.kpis.total_usd - 10.0).abs() < f64::EPSILON);
 
         add_note("Probe".into(), "searchable payload in a note".into(), None).expect("add note");
@@ -6095,7 +6187,7 @@ mod tests {
             role: "work".into(),
             board: true,
             custom: true,
-            target_rate: 42.5,
+            target_rate_minor: 4250,
         }];
         let matrix = HashMap::from([("dev".to_string(), 100)]);
         complete_onboarding(OnboardingPayload {
@@ -6116,7 +6208,7 @@ mod tests {
         assert_eq!(workspace.currency, "EUR");
         assert_eq!(workspace.weekly_target_hours, 30.0);
         assert_eq!(workspace.energy_matrix.get("dev"), Some(&100));
-        assert_eq!(workspace.sites[0].target_rate, 42.5);
+        assert_eq!(workspace.sites[0].target_rate_minor, 4250);
         drop(guard);
     }
 
@@ -6152,7 +6244,12 @@ mod tests {
         assert_eq!(platform, 0, "platform creation must roll back");
 
         let payout_platform = format!("rollback-payout-{suffix}");
-        assert!(record_payout(payout_platform.clone(), 12.5, Some(1000.0)).is_err());
+        assert!(record_payout(
+            payout_platform.clone(),
+            "12.50".into(),
+            Some("1000.00".into())
+        )
+        .is_err());
         let payouts: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM payouts WHERE platform_id = ?1",
@@ -7261,7 +7358,7 @@ finally:
                 preferred_categories='[\"ai_training\"]', preferred_platforms='[\"outlier\"]',
                 onboarding_completed=1, display_name='Operator', language='en', country='IN',
                 date_format='dmy', notification_enabled=0, focus_session_mins=30,
-                monthly_earnings_target=500.0, operator_pin_salt='aa', operator_pin_verifier='bb',
+                monthly_earnings_target_minor=50000, operator_pin_salt='aa', operator_pin_verifier='bb',
                 updated_at='2026-01-02 03:04:05' WHERE id=1",
             [],
         )
@@ -7282,9 +7379,9 @@ finally:
         .unwrap();
         conn.execute(
             "INSERT INTO workspace_sites
-                (id, name, url, category, role, board, custom, created_at, target_rate)
+                (id, name, url, category, role, board, custom, created_at, target_rate_minor)
              VALUES ('example', 'Example', 'https://example.com', 'dev', 'work', 1, 1,
-                     '2026-01-02 03:04:05', 42.5)",
+                     '2026-01-02 03:04:05', 4250)",
             [],
         )
         .unwrap();
@@ -7301,8 +7398,8 @@ finally:
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO payouts (platform_id, paid_at, amount_usd, settled_inr)
-             VALUES ('outlier', '2026-01-02 04:00:00', 10.5, 830.0)",
+            "INSERT INTO payouts (platform_id, paid_at, amount_usd_cents, settled_inr_paise)
+             VALUES ('outlier', '2026-01-02 04:00:00', 1050, 83000)",
             [],
         )
         .unwrap();
@@ -7334,7 +7431,7 @@ finally:
         let rust_doc: Value =
             serde_json::from_str(&fs::read_to_string(&rust_json).unwrap()).unwrap();
         assert_camel_case_keys(&rust_doc);
-        assert_eq!(rust_doc["schemaVersion"], 1);
+        assert_eq!(rust_doc["schemaVersion"], 2);
         assert_eq!(rust_doc["app"], "Vantage");
         let exported_at = rust_doc["exportedAt"].as_str().expect("exportedAt string");
         assert!(
@@ -7362,7 +7459,11 @@ finally:
             "workspaceSites",
         ];
         assert_eq!(rust_keys, expected_keys);
+        assert_eq!(rust_doc["preferences"]["monthlyEarningsTargetMinor"], 50000);
         assert_eq!(rust_doc["workspaceProfile"]["currency"], "EUR");
+        assert_eq!(rust_doc["workspaceSites"][0]["targetRateMinor"], 4250);
+        assert_eq!(rust_doc["payouts"][0]["amountUsdCents"], 1050);
+        assert_eq!(rust_doc["payouts"][0]["settledInrPaise"], 83000);
         assert_eq!(rust_doc["workspaceSites"][0]["id"], "example");
         assert_eq!(rust_doc["appMeta"][0]["key"], "schedule_tracks");
         assert_eq!(rust_doc["preferences"]["displayName"], "Operator");
@@ -7401,6 +7502,15 @@ finally:
         }
         let rust_notes = fs::read_to_string(rust_csv.join("notes.csv")).unwrap();
         assert!(rust_notes.contains("' =1+1"), "{rust_notes}");
+        let rust_payouts = fs::read_to_string(rust_csv.join("payouts.csv")).unwrap();
+        assert!(
+            rust_payouts.contains("1050,83000\r\n"),
+            "payout CSV must contain integer minor units without decimals: {rust_payouts}"
+        );
+        assert!(
+            !rust_payouts.contains("1050.0") && !rust_payouts.contains("83000.0"),
+            "integer minor units must not be formatted as floats"
+        );
         assert_eq!(csv_sanitize("\n=1+1"), "'\n=1+1");
         assert_eq!(csv_sanitize(" =1+1"), "' =1+1");
         assert_eq!(csv_sanitize("\t=1+1"), "'\t=1+1");
@@ -7491,6 +7601,17 @@ finally:
         }
         let python_notes = fs::read_to_string(python_csv.join("notes.csv")).unwrap();
         assert!(python_notes.contains("' =1+1"), "{python_notes}");
+        let python_payouts = fs::read_to_string(python_csv.join("payouts.csv")).unwrap();
+        assert_eq!(
+            rust_payouts, python_payouts,
+            "Rust and Python payout CSV must match byte for byte"
+        );
+        for runtime in [&rust_csv, &python_csv] {
+            let prefs_csv = fs::read_to_string(runtime.join("user_preferences.csv")).unwrap();
+            assert!(prefs_csv.contains(",50000,"), "{prefs_csv}");
+            let sites_csv = fs::read_to_string(runtime.join("workspace_sites.csv")).unwrap();
+            assert!(sites_csv.contains(",4250\r\n"), "{sites_csv}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7621,5 +7742,153 @@ finally:
         );
         assert!(error.len() < 20_000, "diagnostics must stay bounded");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn money_uses_exact_minor_units_without_float_drift() {
+        // Strict string parsing: no floats, exponents, signs or 3rd decimal.
+        assert_eq!(parse_minor_units("0").unwrap(), 0);
+        assert_eq!(parse_minor_units("0.10").unwrap(), 10);
+        assert_eq!(parse_minor_units("0.2").unwrap(), 20);
+        assert_eq!(parse_minor_units("19.99").unwrap(), 1999);
+        assert_eq!(parse_minor_units("1234.56").unwrap(), 123456);
+        for invalid in [
+            "1.005", "1e3", "NaN", "Infinity", "-1", "+1", "", "1.", ".5", "1,000", " 1.00",
+            "1.2.3",
+        ] {
+            assert!(
+                parse_minor_units(invalid).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+        assert_eq!(format_minor_units(2029), "20.29");
+        assert_eq!(format_minor_units(5), "0.05");
+        assert_eq!(format_minor_units(-5), "-0.05");
+
+        // Three payouts through the command layer must total exactly 20.29.
+        let (_guard, dir) = shared_data_dir();
+        // Another test may have configured a workspace; use a selected rig so
+        // the dashboard's workspace filter cannot hide these payouts.
+        let payout_platform: String = {
+            let conn = db::open(&dir.join(db::DB_FILE)).expect("open shared db");
+            conn.query_row(
+                "SELECT id FROM workspace_sites ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| "money-test".into())
+        };
+        let before = get_dashboard()
+            .expect("dashboard before")
+            .kpis
+            .total_usd_cents;
+        for invalid in ["1.005", "1e3", "NaN", "Infinity", "-1", ""] {
+            assert!(
+                record_payout(payout_platform.clone(), invalid.into(), None).is_err(),
+                "record_payout must reject {invalid}"
+            );
+        }
+        assert_eq!(
+            get_dashboard()
+                .expect("dashboard after rejected input")
+                .kpis
+                .total_usd_cents,
+            before,
+            "rejected payout input must not change the ledger"
+        );
+        for amount in ["0.10", "0.20", "19.99"] {
+            record_payout(payout_platform.clone(), amount.into(), None).expect("record payout");
+        }
+        let after = get_dashboard()
+            .expect("dashboard after")
+            .kpis
+            .total_usd_cents;
+        assert_eq!(after - before, 2029, "20.29 must be exact");
+        assert_eq!(
+            format_minor_units(after - before),
+            "20.29",
+            "displayed payout total has no float drift"
+        );
+
+        // Repeating a 0.10 payout 100 times stays exactly 10.00.
+        let repeated_before = get_dashboard().expect("dashboard").kpis.total_usd_cents;
+        for _ in 0..100 {
+            record_payout(payout_platform.clone(), "0.10".into(), Some("0.00".into()))
+                .expect("repeat payout");
+        }
+        let repeated_after = get_dashboard().expect("dashboard").kpis.total_usd_cents;
+        assert_eq!(repeated_after - repeated_before, 1000);
+
+        let conn = db::open(&dir.join(db::DB_FILE)).expect("open shared db");
+        let stored: i64 = conn
+            .query_row(
+                "SELECT amount_usd_cents FROM payouts WHERE platform_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                params![payout_platform],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 10);
+        let kind: String = conn
+            .query_row(
+                "SELECT typeof(amount_usd_cents) FROM payouts WHERE platform_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                params![payout_platform],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "integer");
+
+        // Derived rates are computed in integers with one half-up rounding rule.
+        let (_rate_dir, rate_conn) = temp_database("money-rate");
+        rate_conn
+            .execute(
+                "INSERT INTO platforms (id, status) VALUES ('rate', 'active')",
+                [],
+            )
+            .unwrap();
+        rate_conn
+            .execute(
+                "INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode)
+                 VALUES ('rate', '2026-01-01 09:00:00', 8, 0)",
+                [],
+            )
+            .unwrap();
+        rate_conn
+            .execute(
+                "INSERT INTO payouts (platform_id, paid_at, amount_usd_cents, settled_inr_paise)
+                 VALUES ('rate', '2026-01-01 10:00:00', 1, 3)",
+                [],
+            )
+            .unwrap();
+        rate_conn
+            .execute(
+                "INSERT INTO platforms (id, status) VALUES ('rate-zero', 'active')",
+                [],
+            )
+            .unwrap();
+        let rate_dashboard = load_dashboard(&rate_conn).expect("rate dashboard");
+        let rate = rate_dashboard
+            .platforms
+            .iter()
+            .find(|platform| platform.platform_id == "rate")
+            .expect("rate platform");
+        // 1 cent / 8 minutes = 7.5 cents/hour -> 8; 3 paise -> 22.5 -> 23.
+        assert_eq!(rate.usd_cents_per_hr, 8);
+        assert_eq!(rate.inr_paise_per_hr, 23);
+        let zero_rate = rate_dashboard
+            .platforms
+            .iter()
+            .find(|platform| platform.platform_id == "rate-zero")
+            .expect("zero-minute platform");
+        assert_eq!(zero_rate.usd_cents_per_hr, 0);
+        assert_eq!(zero_rate.inr_paise_per_hr, 0);
+        assert_eq!(rate_dashboard.kpis.total_usd_cents, 1);
+        assert_eq!(rate_dashboard.kpis.total_inr_paise, 3);
+        assert_eq!(rate_dashboard.kpis.usd_cents_per_hr, 8);
+        assert_eq!(rate_dashboard.kpis.inr_paise_per_hr, 23);
+        assert_eq!(rate_dashboard.kpis.blended_inr_paise_per_hr, 23);
+        assert_eq!(minor_units_per_hour(1, 0), 0);
+        assert_eq!(minor_units_per_hour(i64::MAX, 1), i64::MAX);
     }
 }

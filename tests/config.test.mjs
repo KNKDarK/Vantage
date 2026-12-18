@@ -109,7 +109,7 @@ test("the installer policy keeps in-place upgrades and blocks silent downgrades"
 test("the JSON export types match the versioned camelCase contract", () => {
   const source = readText("src/lib/types.ts");
   assert.match(source, /export type JsonExportDocument = \{/);
-  assert.match(source, /schemaVersion: 1;/);
+  assert.match(source, /schemaVersion: 2;/);
   assert.match(source, /exportedAt: string;/);
   for (const key of [
     "preferences",
@@ -127,6 +127,14 @@ test("the JSON export types match the versioned camelCase contract", () => {
     "todos",
   ]) {
     assert.match(source, new RegExp(`\\b${key}:`), `JsonExportDocument has ${key}`);
+  }
+  for (const key of [
+    "monthlyEarningsTargetMinor",
+    "targetRateMinor",
+    "amountUsdCents",
+    "settledInrPaise",
+  ]) {
+    assert.match(source, new RegExp(`\\b${key}:`), `${key} is an exact minor-unit export field`);
   }
   const prefsBlock = source.slice(
     source.indexOf("export type ExportPreferences"),

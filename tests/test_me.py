@@ -39,6 +39,7 @@ def legacy_fixture(path: Path, with_blocker: bool = True) -> None:
             )
         conn.executescript(
             """
+            INSERT INTO platforms (id, status) VALUES ('outlier', 'active');
             INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode, notes)
                 VALUES ('outlier', '2026-01-02 09:00:00', 90, 0, 'legacy session');
             INSERT INTO payouts (platform_id, paid_at, amount_usd, settled_inr)
@@ -74,7 +75,7 @@ class CliDataValidationTests(unittest.TestCase):
         self.conn.close()
 
     def test_paid_rejects_invalid_usd_without_mutation(self):
-        for amount in (0, -1, float("nan"), float("inf"), float("-inf")):
+        for amount in ("0", "-1", "nan", "inf", "-inf", "1e3", "1.005", "NaN", "Infinity"):
             with self.subTest(amount=amount):
                 with self.assertRaises(SystemExit):
                     me.cmd_paid(
@@ -91,12 +92,12 @@ class CliDataValidationTests(unittest.TestCase):
                 )
 
     def test_paid_rejects_invalid_inr_without_mutation(self):
-        for amount in (-1, float("nan"), float("inf"), float("-inf")):
+        for amount in ("-1", "nan", "inf", "-inf", "1e3", "1.005"):
             with self.subTest(amount=amount):
                 with self.assertRaises(SystemExit):
                     me.cmd_paid(
                         self.conn,
-                        argparse.Namespace(platform="test-payout", usd=1, inr=amount),
+                        argparse.Namespace(platform="test-payout", usd="1", inr=amount),
                     )
                 self.assertIsNone(
                     self.conn.execute(
@@ -455,7 +456,8 @@ class FreshInstallTests(unittest.TestCase):
                     # The exact columns the Rust dashboard selects.
                     rows = conn.execute(
                         "SELECT platform_id, status, last_checked_at, next_action, total_mins,"
-                        " total_usd, total_inr, usd_per_hr, inr_per_hr, unbilled_mins"
+                        " total_usd_cents, total_inr_paise, usd_cents_per_hr,"
+                        " inr_paise_per_hr, unbilled_mins"
                         " FROM platform_rates"
                     ).fetchall()
                     self.assertEqual(len(rows), 0)
@@ -722,7 +724,7 @@ class AiIndependenceTests(unittest.TestCase):
                             conn, argparse.Namespace(platform="outlier", mins=15, note="no ai")
                         )
                         me.cmd_paid(
-                            conn, argparse.Namespace(platform="outlier", usd=5.0, inr=None)
+                            conn, argparse.Namespace(platform="outlier", usd="5.0", inr=None)
                         )
                         me.cmd_target(conn, argparse.Namespace(metric="reply", target=4))
                         me.cmd_note(
@@ -1161,7 +1163,7 @@ class Wave5HardeningTests(unittest.TestCase):
                         "productivity_goal_hours=7.5, preferred_categories='[\"ai_training\"]', "
                         "preferred_platforms='[\"outlier\"]', onboarding_completed=1, "
                         "display_name='Operator', language='en', country='IN', date_format='dmy', "
-                        "notification_enabled=0, focus_session_mins=30, monthly_earnings_target=500.0, "
+                        "notification_enabled=0, focus_session_mins=30, monthly_earnings_target_minor=50000, "
                         "operator_pin_salt='aa', operator_pin_verifier='bb', "
                         "updated_at='2026-01-02 03:04:05' WHERE id=1"
                     )
@@ -1173,9 +1175,9 @@ class Wave5HardeningTests(unittest.TestCase):
                     )
                     conn.execute(
                         "INSERT INTO workspace_sites "
-                        "(id, name, url, category, role, board, custom, created_at, target_rate) "
+                        "(id, name, url, category, role, board, custom, created_at, target_rate_minor) "
                         "VALUES ('example', 'Example', 'https://example.com', 'dev', 'work', 1, 1, "
-                        "'2026-01-02 03:04:05', 42.5)"
+                        "'2026-01-02 03:04:05', 4250)"
                     )
                     conn.execute(
                         "INSERT INTO app_meta (key, value) VALUES ('schedule_tracks', '[\"dev\"]')"
@@ -1209,7 +1211,7 @@ class Wave5HardeningTests(unittest.TestCase):
                 "workspaceSites",
             }
             self.assertEqual(set(payload.keys()), expected_keys)
-            self.assertEqual(payload["schemaVersion"], 1)
+            self.assertEqual(payload["schemaVersion"], 2)
             self.assertRegex(payload["exportedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
             def assert_camel(value):
@@ -1228,10 +1230,12 @@ class Wave5HardeningTests(unittest.TestCase):
             self.assertEqual(prefs["preferredCategories"], ["ai_training"])
             self.assertEqual(prefs["operatorPinSalt"], "aa")
             self.assertEqual(prefs["operatorPinVerifier"], "bb")
+            self.assertEqual(prefs["monthlyEarningsTargetMinor"], 50000)
             self.assertEqual(payload["workspaceProfile"]["focusAreas"], ["dev"])
             self.assertEqual(payload["workspaceProfile"]["currency"], "EUR")
             self.assertEqual(payload["workspaceProfile"]["energyMatrix"], {"dev": 100})
             self.assertEqual(payload["workspaceSites"][0]["id"], "example")
+            self.assertEqual(payload["workspaceSites"][0]["targetRateMinor"], 4250)
             self.assertEqual(payload["appMeta"][0]["key"], "schedule_tracks")
             on_disk = __import__("json").loads(export_file.read_text(encoding="utf-8"))
             self.assertEqual(on_disk, payload)
@@ -1255,6 +1259,131 @@ class Wave5HardeningTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         me.cmd_prefs(conn, argparse.Namespace(currency="EUR", timezone=None))
                     me.cmd_prefs(conn, argparse.Namespace(currency="INR", timezone="UTC"))
+                finally:
+                    conn.close()
+
+
+class MoneyPrecisionTests(unittest.TestCase):
+    def test_money_migration_and_cli_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "legacy"
+            legacy_fixture(legacy / "me.db", with_blocker=True)
+            with data_env(root, legacy):
+                conn = me.get_db()
+                try:
+                    self.assertEqual(me.schema_version(conn), me.latest_schema_version())
+
+                    legacy_payout = conn.execute(
+                        "SELECT amount_usd_cents, settled_inr_paise, "
+                        "typeof(amount_usd_cents) AS kind FROM payouts ORDER BY id LIMIT 1"
+                    ).fetchone()
+                    self.assertEqual(legacy_payout["amount_usd_cents"], 2550)
+                    self.assertEqual(legacy_payout["settled_inr_paise"], 210000)
+                    self.assertEqual(legacy_payout["kind"], "integer")
+                    self.assertEqual(
+                        conn.execute("PRAGMA integrity_check").fetchone()[0], "ok"
+                    )
+                    self.assertEqual(
+                        conn.execute("PRAGMA foreign_key_check").fetchall(), []
+                    )
+
+                    me.cmd_paid(
+                        conn, argparse.Namespace(platform="outlier", usd="0.10", inr=None)
+                    )
+                    me.cmd_paid(
+                        conn,
+                        argparse.Namespace(platform="outlier", usd="0.20", inr="0.30"),
+                    )
+                    total = conn.execute(
+                        "SELECT SUM(amount_usd_cents) FROM payouts"
+                    ).fetchone()[0]
+                    self.assertEqual(total, 2550 + 10 + 20)
+                    settled = conn.execute(
+                        "SELECT SUM(settled_inr_paise) FROM payouts"
+                    ).fetchone()[0]
+                    self.assertEqual(settled, 210000 + 30)
+                    self.assertEqual(me.format_minor_units(30), "0.30")
+                    self.assertEqual(me.format_minor_units(-5), "-0.05")
+                    new_total = conn.execute(
+                        "SELECT SUM(amount_usd_cents) FROM "
+                        "(SELECT amount_usd_cents FROM payouts ORDER BY id DESC LIMIT 2)"
+                    ).fetchone()[0]
+                    self.assertEqual(new_total, 30, "0.10 + 0.20 is exactly 30 cents")
+                    self.assertEqual(me.format_minor_units(new_total), "0.30")
+
+                    count_before = conn.execute(
+                        "SELECT COUNT(*) FROM payouts"
+                    ).fetchone()[0]
+                    for invalid in ("1.005", "nan", "1e3", "Infinity", "-1"):
+                        with self.subTest(invalid=invalid):
+                            with self.assertRaises(SystemExit):
+                                me.cmd_paid(
+                                    conn,
+                                    argparse.Namespace(
+                                        platform="outlier", usd=invalid, inr=None
+                                    ),
+                                )
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM payouts").fetchone()[0],
+                        count_before,
+                        "rejected input must not mutate the ledger",
+                    )
+
+                    payload = me.build_json_export(conn)
+                    self.assertEqual(payload["schemaVersion"], 2)
+                    payout = payload["payouts"][-1]
+                    self.assertEqual(
+                        set(payout),
+                        {
+                            "id",
+                            "platformId",
+                            "paidAt",
+                            "amountUsdCents",
+                            "settledInrPaise",
+                        },
+                    )
+                    self.assertEqual(payout["amountUsdCents"], 20)
+                    self.assertEqual(payout["settledInrPaise"], 30)
+
+                    csv_dir = root / "money-csv"
+                    me.cmd_export(
+                        conn, argparse.Namespace(format="csv", out=str(csv_dir))
+                    )
+                    payouts_csv = (csv_dir / "payouts.csv").read_bytes()
+                    self.assertIn(b"amount_usd_cents,settled_inr_paise\r\n", payouts_csv)
+                    self.assertTrue(payouts_csv.endswith(b",20,30\r\n"), payouts_csv)
+                    self.assertNotIn(b"20.0", payouts_csv)
+                    self.assertNotIn(b"30.0", payouts_csv)
+                    sites_csv = (csv_dir / "workspace_sites.csv").read_text(encoding="utf-8")
+                    prefs_csv = (csv_dir / "user_preferences.csv").read_text(encoding="utf-8")
+                    self.assertIn("target_rate_minor", sites_csv.splitlines()[0])
+                    self.assertIn("monthly_earnings_target_minor", prefs_csv.splitlines()[0])
+
+                    # The Python contract is locked to the Rust and TypeScript
+                    # contracts by source assertions; cargo tests exercise the
+                    # full runtime JSON/CSV parity.
+                    repo = Path(__file__).resolve().parent.parent
+                    rust = (repo / "src-tauri/src/lib.rs").read_text(encoding="utf-8")
+                    self.assertIn("const EXPORT_SCHEMA_VERSION: i64 = 2;", rust)
+                    for key in (
+                        '"monthlyEarningsTargetMinor"',
+                        '"targetRateMinor"',
+                        '"amountUsdCents"',
+                        '"settledInrPaise"',
+                    ):
+                        self.assertIn(key, rust)
+                    types = (repo / "src/lib/types.ts").read_text(encoding="utf-8")
+                    self.assertIn("schemaVersion: 2;", types)
+                    for key in (
+                        "monthlyEarningsTargetMinor",
+                        "targetRateMinor",
+                        "amountUsdCents",
+                        "settledInrPaise",
+                    ):
+                        self.assertIn(key, types)
+                    self.assertIn("usdCentsPerHr", types)
+                    self.assertIn("blendedInrPaisePerHr", types)
                 finally:
                     conn.close()
 

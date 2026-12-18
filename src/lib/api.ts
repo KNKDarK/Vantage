@@ -41,7 +41,7 @@ export const api = {
   logWork: (platformId: string, mins: number, focusMode: boolean, note: string | null) =>
     invoke<Dashboard>("log_work", { platformId, mins, focusMode, note }),
 
-  recordPayout: (platformId: string, usd: number, inr: number | null) =>
+  recordPayout: (platformId: string, usd: string, inr: string | null) =>
     invoke<Dashboard>("record_payout", { platformId, usd, inr }),
 
   addNote: (title: string, body: string, platformId: string | null) =>
@@ -133,7 +133,7 @@ export const api = {
     dateFormat?: string;
     notificationEnabled?: boolean;
     focusSessionMins?: number;
-    monthlyEarningsTarget?: number;
+    monthlyEarningsTargetMinor?: number;
   }) => invoke<UserPreferences>("update_preferences", patch),
 
   validateDatabase: () => invoke<ValidationReport>("validate_database"),

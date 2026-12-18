@@ -3,6 +3,7 @@ import argparse
 import atexit
 import csv
 import datetime as dt
+from decimal import Decimal, InvalidOperation, localcontext
 import ipaddress
 import json
 import math
@@ -915,19 +916,19 @@ def cmd_status(conn: sqlite3.Connection, _args: argparse.Namespace) -> None:
     header = f"{'PLATFORM':<15} {'STATUS':<11} {'LAST CHECK':<17} {'UNBILLED':<9} {'USD/HR':<8} {'INR/HR':<9} NEXT ACTION"
     print(header)
     print("-" * len(header))
-    tot_usd = 0.0
-    tot_inr = 0.0
+    tot_usd = 0
+    tot_inr = 0
     for r in rows:
-        tot_usd += r["total_usd"]
-        tot_inr += r["total_inr"]
+        tot_usd += r["total_usd_cents"]
+        tot_inr += r["total_inr_paise"]
         chk = (r["last_checked_at"] or "never")[:16]
         unb = f"{r['unbilled_mins']}m"
         act = (r["next_action"] or "")[:36]
         print(
             f"{r['platform_id']:<15} {r['status']:<11} {chk:<17} {unb:<9} "
-            f"${r['usd_per_hr']:<7.2f} Rs.{r['inr_per_hr']:<6.0f} {act}"
+            f"${format_minor_units(r['usd_cents_per_hr']):<7} Rs.{format_minor_units(r['inr_paise_per_hr']):<6} {act}"
         )
-    print(f"\nTotal Settled: ${tot_usd:.2f} | Rs.{tot_inr:.2f}")
+    print(f"\nTotal Settled: ${format_minor_units(tot_usd)} | Rs.{format_minor_units(tot_inr)}")
 
     t_rows = conn.execute(
         """
@@ -1001,31 +1002,60 @@ def cmd_done(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
 
 
 def cmd_paid(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
-    usd = float(args.usd)
-    inr = float(args.inr) if args.inr is not None else None
-    if not math.isfinite(usd) or usd <= 0:
+    try:
+        usd_cents = parse_minor_units(args.usd)
+        inr_paise = parse_minor_units(args.inr) if args.inr is not None else None
+    except ValueError as exc:
+        print(str(exc))
+        sys.exit(1)
+    if usd_cents <= 0:
         print("Payout amount must be a finite number greater than zero.")
         sys.exit(1)
-    if inr is not None and (not math.isfinite(inr) or inr < 0):
+    if inr_paise is not None and inr_paise < 0:
         print("Settled INR must be a finite non-negative number.")
         sys.exit(1)
 
     pid = args.platform.lower()
     conn.execute("INSERT OR IGNORE INTO platforms (id, status) VALUES (?, 'active')", (pid,))
     conn.execute(
-        "INSERT INTO payouts (platform_id, paid_at, amount_usd, settled_inr) VALUES (?, ?, ?, ?)",
-        (pid, now_iso(), usd, inr),
+        "INSERT INTO payouts (platform_id, paid_at, amount_usd_cents, settled_inr_paise) VALUES (?, ?, ?, ?)",
+        (pid, now_iso(), usd_cents, inr_paise),
     )
-    inr_txt = f" (Rs.{inr:.2f} landed)" if inr is not None else ""
+    usd = format_minor_units(usd_cents)
+    inr_txt = f" (Rs.{format_minor_units(inr_paise)} landed)" if inr_paise is not None else ""
     write_note(
         conn,
         note_type="auto_milestone",
         source="payout_ledger",
-        title=f"Payout recorded: ${usd:.2f} from {pid}",
-        body_md=f"Recorded payout of **${usd:.2f}**{inr_txt} from `{pid}`.",
+        title=f"Payout recorded: ${usd} from {pid}",
+        body_md=f"Recorded payout of **${usd}**{inr_txt} from `{pid}`.",
         platform_id=pid,
     )
-    print(f"Recorded ${usd:.2f}{inr_txt} for {pid}.")
+    print(f"Recorded ${usd}{inr_txt} for {pid}.")
+
+
+def parse_minor_units(value: str) -> int:
+    """Parse a plain decimal amount with at most two digits after the point."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", value):
+        raise ValueError(
+            "Enter a plain decimal amount (digits and at most two fractional digits). "
+            "Scientific notation, signs, NaN and Infinity are not accepted."
+        )
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("Enter a valid decimal amount.") from exc
+    # scaleb shifts the decimal exponent by two without a float round-trip.
+    with localcontext() as ctx:
+        ctx.prec = max(28, len(value) + 2)
+        return int(amount.scaleb(2))
+
+
+def format_minor_units(value: int) -> str:
+    """Formats integer minor units as a plain decimal, including negatives."""
+    sign = "-" if value < 0 else ""
+    absolute = abs(int(value))
+    return f"{sign}{absolute // 100}.{absolute % 100:02d}"
 
 
 def cmd_hit(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
@@ -1525,8 +1555,15 @@ def redact_user_paths(text: str) -> str:
 def _read_stderr_tail(stream, holder: dict) -> None:
     data = bytearray()
     try:
+        fd = stream.fileno()
+        # Real pipes return an int descriptor. Mock/test streams may return a
+        # sentinel object; never pass that to os.read because it can block on
+        # an unrelated descriptor during interpreter shutdown.
+        if not isinstance(fd, int) or isinstance(fd, bool):
+            holder["data"] = b""
+            return
         while True:
-            chunk = os.read(stream.fileno(), 1024)
+            chunk = os.read(fd, 1024)
             if not chunk:
                 break
             data.extend(chunk)
@@ -1880,7 +1917,7 @@ def csv_cell(value) -> str:
     return text
 
 
-EXPORT_SCHEMA_VERSION = 1
+EXPORT_SCHEMA_VERSION = 2
 
 
 def _export_timestamp() -> str:
@@ -1902,7 +1939,7 @@ def build_json_export(conn: sqlite3.Connection) -> dict:
         SELECT id, currency, timezone, sound_enabled, updated_at, theme, week_start_day,
                productivity_goal_hours, preferred_categories, preferred_platforms,
                onboarding_completed, display_name, language, country, date_format,
-               notification_enabled, focus_session_mins, monthly_earnings_target,
+               notification_enabled, focus_session_mins, monthly_earnings_target_minor,
                operator_pin_salt, operator_pin_verifier
         FROM user_preferences WHERE id = 1
         """
@@ -1927,7 +1964,7 @@ def build_json_export(conn: sqlite3.Connection) -> dict:
             "dateFormat": pref_row["date_format"],
             "notificationEnabled": bool(pref_row["notification_enabled"]),
             "focusSessionMins": pref_row["focus_session_mins"],
-            "monthlyEarningsTarget": float(pref_row["monthly_earnings_target"]),
+            "monthlyEarningsTargetMinor": pref_row["monthly_earnings_target_minor"],
             "operatorPinSalt": pref_row["operator_pin_salt"],
             "operatorPinVerifier": pref_row["operator_pin_verifier"],
         }
@@ -1977,10 +2014,10 @@ def build_json_export(conn: sqlite3.Connection) -> dict:
             "board": bool(r["board"]),
             "custom": bool(r["custom"]),
             "createdAt": r["created_at"],
-            "targetRate": float(r["target_rate"]),
+            "targetRateMinor": r["target_rate_minor"],
         }
         for r in conn.execute(
-            "SELECT id, name, url, category, role, board, custom, created_at, target_rate "
+            "SELECT id, name, url, category, role, board, custom, created_at, target_rate_minor "
             "FROM workspace_sites ORDER BY rowid"
         ).fetchall()
     ]
@@ -2020,11 +2057,11 @@ def build_json_export(conn: sqlite3.Connection) -> dict:
             "id": r["id"],
             "platformId": r["platform_id"],
             "paidAt": r["paid_at"],
-            "amountUsd": float(r["amount_usd"]),
-            "settledInr": None if r["settled_inr"] is None else float(r["settled_inr"]),
+            "amountUsdCents": r["amount_usd_cents"],
+            "settledInrPaise": r["settled_inr_paise"],
         }
         for r in conn.execute(
-            "SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id"
+            "SELECT id, platform_id, paid_at, amount_usd_cents, settled_inr_paise FROM payouts ORDER BY id"
         ).fetchall()
     ]
     pipeline_logs = [
@@ -2105,16 +2142,16 @@ def build_json_export(conn: sqlite3.Connection) -> dict:
 CSV_TABLES = [
     ("platforms.csv", "SELECT id, status, last_checked_at, next_action, blocker FROM platforms ORDER BY id"),
     ("work_sessions.csv", "SELECT id, platform_id, started_at, duration_mins, focus_mode, notes FROM work_sessions ORDER BY id"),
-    ("payouts.csv", "SELECT id, platform_id, paid_at, amount_usd, settled_inr FROM payouts ORDER BY id"),
+    ("payouts.csv", "SELECT id, platform_id, paid_at, amount_usd_cents, settled_inr_paise FROM payouts ORDER BY id"),
     ("pipeline_logs.csv", "SELECT log_date, metric, count FROM pipeline_logs ORDER BY log_date, metric"),
     ("daily_targets.csv", "SELECT metric, target FROM daily_targets ORDER BY metric"),
     ("weekly_schedule.csv", "SELECT day_idx, day_name, category, block_mins, share_pct, focus_plan, suggested_platforms, app_target, proposal_target FROM weekly_schedule ORDER BY day_idx"),
     ("notes.csv", "SELECT id, note_type, source, platform_id, session_id, title, body_md, created_at FROM notes ORDER BY id"),
     ("todos.csv", "SELECT id, text, done, priority, created_at FROM todos ORDER BY created_at DESC"),
     ("operator_state.csv", "SELECT id, xp, visit_days, debrief_reason, debrief_result, localstorage_migrated, updated_at FROM operator_state ORDER BY id"),
-    ("user_preferences.csv", "SELECT id, currency, timezone, sound_enabled, updated_at, theme, week_start_day, productivity_goal_hours, preferred_categories, preferred_platforms, onboarding_completed, display_name, language, country, date_format, notification_enabled, focus_session_mins, monthly_earnings_target, operator_pin_salt, operator_pin_verifier FROM user_preferences ORDER BY id"),
+    ("user_preferences.csv", "SELECT id, currency, timezone, sound_enabled, updated_at, theme, week_start_day, productivity_goal_hours, preferred_categories, preferred_platforms, onboarding_completed, display_name, language, country, date_format, notification_enabled, focus_session_mins, monthly_earnings_target_minor, operator_pin_salt, operator_pin_verifier FROM user_preferences ORDER BY id"),
     ("workspace_profile.csv", "SELECT id, focus_areas, onboarded_at, updated_at, currency, weekly_target_hours, energy_matrix FROM workspace_profile ORDER BY id"),
-    ("workspace_sites.csv", "SELECT id, name, url, category, role, board, custom, created_at, target_rate FROM workspace_sites ORDER BY rowid"),
+    ("workspace_sites.csv", "SELECT id, name, url, category, role, board, custom, created_at, target_rate_minor FROM workspace_sites ORDER BY rowid"),
     ("app_meta.csv", "SELECT key, value FROM app_meta ORDER BY key"),
 ]
 
@@ -2211,8 +2248,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_paid = sub.add_parser("paid", help="Record a settled payout")
     sp_paid.add_argument("platform")
-    sp_paid.add_argument("usd", type=float)
-    sp_paid.add_argument("--inr", type=float, default=None)
+    # Keep the raw decimal string: float(x) * 100 would reintroduce binary drift
+    # and would silently accept scientific notation such as "1e3".
+    sp_paid.add_argument("usd", type=str)
+    sp_paid.add_argument("--inr", type=str, default=None)
 
     sp_hit = sub.add_parser("hit", help="Increment daily pipeline counter (app, proposal, reply)")
     sp_hit.add_argument("metric")

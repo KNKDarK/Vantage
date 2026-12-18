@@ -12,9 +12,11 @@ Supporting folders inside `%LOCALAPPDATA%\Vantage\`:
 
 ## Export Contract
 
-Rust and Python share one JSON contract: `app`, `schemaVersion` (currently `1` for the export contract), UTC ISO-8601 `exportedAt`, `preferences`, `operatorState`, `workspaceProfile`, `workspaceSites`, `appMeta`, `platforms`, `workSessions`, `payouts`, `pipelineLogs`, `dailyTargets`, `weeklySchedule`, `notes`, and `todos`. All fields use camelCase and both runtimes export the same complete table set. CSV exports write the same 13 tables (`platforms`, `work_sessions`, `payouts`, `pipeline_logs`, `daily_targets`, `weekly_schedule`, `notes`, `todos`, `operator_state`, `user_preferences`, `workspace_profile`, `workspace_sites`, `app_meta`) with identical column headers and RFC-4180 CRLF endings.
+Rust and Python share one JSON contract: `app`, `schemaVersion` (currently `2` for the export contract), UTC ISO-8601 `exportedAt`, `preferences`, `operatorState`, `workspaceProfile`, `workspaceSites`, `appMeta`, `platforms`, `workSessions`, `payouts`, `pipelineLogs`, `dailyTargets`, `weeklySchedule`, `notes`, and `todos`. All fields use camelCase and both runtimes export the same complete table set. CSV exports write the same 13 tables (`platforms`, `work_sessions`, `payouts`, `pipeline_logs`, `daily_targets`, `weekly_schedule`, `notes`, `todos`, `operator_state`, `user_preferences`, `workspace_profile`, `workspace_sites`, `app_meta`) with identical column headers and RFC-4180 CRLF endings.
 
-Ledger/preference currency is constrained to `USD` or `INR` by migration `0004`. `workspace_profile.currency` also accepts `EUR` as a workspace display-only budget currency; it does not change the ledger currency.
+Since migration `0009_money_minor_units`, monetary values are stored and exported as exact integer minor units: USD in cents (`amount_usd_cents` / `amountUsdCents`), INR in paise (`settled_inr_paise` / `settledInrPaise`), and workspace targets in minor units of the selected workspace currency (`target_rate_minor` / `targetRateMinor`, `monthly_earnings_target_minor` / `monthlyEarningsTargetMinor`). The UI reads the exact integer IPC fields (`totalUsdCents`, `usdCentsPerHr`, `blendedInrPaisePerHr`, and so on) and formats them without float rate math; legacy decimal fields such as `totalUsd` are derived-only compatibility values. Inputs must be plain decimal strings with at most two fractional digits; scientific notation, signs, NaN and Infinity are rejected.
+
+Ledger/preference currency is constrained to `USD` or `INR` by migration `0004`. `workspace_profile.currency` also accepts `EUR` as a workspace display-only budget currency; it does not change the ledger currency. **There is no implicit FX conversion:** USD and INR amounts are stored, aggregated and exported separately. `'EUR'` only labels a workspace budget; it never converts USD/INR ledger values.
 - `config.json`: Optional local AI and repository configuration.
 
 ## Concurrency & Pragmas
@@ -34,6 +36,7 @@ Both Rust (`db::open`) and Python (`me.get_db`) open SQLite with:
 - `0008_query_indexes.sql`: Adds indexes for session dates, platform lookups, payout dates, pipeline dates, note type and date, and workspace site role. Read-side only; no data changes.
 - `0003_platform_rates_and_schedule.sql`: Creates `platform_rates` view, `weekly_schedule` table (Mon–Sun defaults), `app_meta` table, and `freelance`/`bugbounty` platform rows.
 - `0004_todos_rewards_and_preferences.sql`: Creates `todos`, `operator_state` (XP, `visit_days`, debrief state, `localstorage_migrated`), and `user_preferences` (`currency`, `timezone`, `sound_enabled`).
+- `0009_money_minor_units.sql`: Rebuilds `payouts`, `user_preferences`, and `workspace_sites` with integer minor-unit columns (`amount_usd_cents`, `settled_inr_paise`, `monthly_earnings_target_minor`, `target_rate_minor`), recreates their indexes, and recreates `platform_rates` with integer half-up hourly rates. Legacy `REAL` amounts convert with `CAST(ROUND(col * 100.0) AS INTEGER)` and NULL stays NULL.
 
 Applied versions are tracked in `schema_migrations`. Pre-migration legacy databases (`%LOCALAPPDATA%\me\me.db`) are inspected and baselined at version 1 or 2 without replaying `0001_baseline.sql`; unrecognised databases are refused untouched.
 

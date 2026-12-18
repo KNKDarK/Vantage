@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Dashboard } from "../lib/types";
 import { api, errorText } from "../lib/api";
+import { formatMinorUnits, parseMinorUnits, usdCentsToXp } from "../lib/money";
 import { Chevron, Spinner } from "./icons";
 
 type ShellProps = {
@@ -191,22 +192,22 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    const usd = Number(amount);
-    if (!platformId || !Number.isFinite(usd) || usd <= 0) {
+    const usdCents = parseMinorUnits(amount);
+    if (!platformId || usdCents === null || usdCents <= 0) {
       notify("Enter a platform and a USD amount above zero.", "err");
       return;
     }
-    const inr = settled.trim() === "" ? null : Number(settled);
-    if (inr !== null && (!Number.isFinite(inr) || inr < 0)) {
+    const inrPaise = settled === "" ? null : parseMinorUnits(settled);
+    if (inrPaise === null && settled !== "") {
       notify("Settled INR must be a valid number.", "err");
       return;
     }
     setBusy(true);
     try {
-      const d = await api.recordPayout(platformId, usd, inr);
+      const d = await api.recordPayout(platformId, amount, settled === "" ? null : settled);
       onSaved(d);
-      onEarn(Math.round(usd * 15), window.innerWidth / 2, 140, "#00FF9D");
-      notify(`Recorded $${usd.toFixed(2)} from ${platformId}.`, "ok");
+      onEarn(usdCentsToXp(usdCents), window.innerWidth / 2, 140, "#00FF9D");
+      notify(`Recorded ${formatMinorUnits(usdCents, "USD")} from ${platformId}.`, "ok");
       onClose();
     } catch (err) {
       notify(errorText(err), "err");

@@ -29,7 +29,7 @@ Static inspection of `src/`, `src-tauri/src/`, and `me.py` confirms:
 - You own 100% of your data in `vantage.db`.
 - You can export your entire ledger at any time via **Vault & Prefs -> Export JSON / Export CSV** or `python me.py export --format json|csv`.
 - CSV exports put an apostrophe before any text cell whose first non-whitespace character is `=`, `+`, `-`, or `@`, or whose first character is tab, carriage return, or newline. Plain signed numbers keep their sign. This stops spreadsheet programs from running untrusted text as a formula.
-- JSON exports use one shared contract (`schemaVersion: 1`, UTC ISO-8601 `exportedAt`, camelCase fields) and include all user-data tables. CSV exports cover the same tables with identical headers and RFC-4180 CRLF line endings.
-- The workspace budget currency may be USD, INR, or EUR (display-only). Ledger and preference currency stays USD or INR, matching the database constraint.
+- JSON exports use one shared contract (`schemaVersion: 2`, UTC ISO-8601 `exportedAt`, camelCase fields) and include all user-data tables. Money fields are exact integer minor units (`amountUsdCents` in USD cents, `settledInrPaise` in INR paise, and `*Minor` for workspace targets). CSV exports cover the same tables with identical headers and RFC-4180 CRLF line endings.
+- The workspace budget currency may be USD, INR, or EUR (display-only). Ledger and preference currency stays USD or INR, matching the database constraint. There is no implicit FX conversion: USD and INR stay separate in storage, aggregation, and exports; EUR never converts ledger money.
 - You can create portable SQLite backups via **Vault & Prefs -> Create Backup** or `python me.py backup`.
 - The optional local PIN is a UI lock only. It does **not** encrypt or password-protect `vantage.db`.

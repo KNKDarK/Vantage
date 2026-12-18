@@ -71,6 +71,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0008_query_indexes",
         sql: include_str!("../../migrations/0008_query_indexes.sql"),
     },
+    Migration {
+        version: 9,
+        name: "0009_money_minor_units",
+        sql: include_str!("../../migrations/0009_money_minor_units.sql"),
+    },
 ];
 
 /// Tables that identify a database as the legacy personal Vantage schema.
@@ -218,6 +223,30 @@ pub fn migrate(conn: &Connection) -> Result<i64, String> {
                 apply_migration_in_tx(conn, migration)?;
                 return Ok(None);
             }
+            // A table rebuild must never leave the database structurally unsound.
+            // Both pragmas are safe inside the write transaction held by migrate().
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .map_err(|e| format!("integrity_check after migration: {e}"))?;
+            if integrity != "ok" {
+                return Err(format!("migration left an invalid database: {integrity}"));
+            }
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check")
+                .map_err(|e| format!("foreign_key_check prepare: {e}"))?;
+            let mut fk_rows = fk_stmt
+                .query([])
+                .map_err(|e| format!("foreign_key_check: {e}"))?;
+            if fk_rows
+                .next()
+                .map_err(|e| format!("foreign_key_check row: {e}"))?
+                .is_some()
+            {
+                return Err("migration left foreign key violations".into());
+            }
+            drop(fk_rows);
+            drop(fk_stmt);
+
             let version = schema_version(conn).map_err(|e| e.to_string())?;
             Ok(Some(version))
         })();
@@ -1917,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn query_indexes_exist_after_migration_eight() {
+    fn query_indexes_survive_the_money_migration() {
         let dir = unique_temp_dir("indexes");
         let path = dir.join(DB_FILE);
         initialize(&path).expect("init");
@@ -1941,7 +1970,7 @@ mod tests {
                 "missing {expected}: {names:?}"
             );
         }
-        assert_eq!(schema_version(&conn).unwrap(), 8);
+        assert_eq!(schema_version(&conn).unwrap(), latest_version());
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM work_sessions"), 0);
     }
 
@@ -2203,7 +2232,7 @@ mod tests {
         let conn = open(&path).unwrap();
         assert!(has_column(&conn, "workspace_profile", "currency").unwrap());
         assert!(has_column(&conn, "workspace_profile", "energy_matrix").unwrap());
-        assert!(has_column(&conn, "workspace_sites", "target_rate").unwrap());
+        assert!(has_column(&conn, "workspace_sites", "target_rate_minor").unwrap());
         assert!(has_column(&conn, "user_preferences", "operator_pin_verifier").unwrap());
     }
 
@@ -2568,5 +2597,214 @@ mod tests {
             .query_row("SELECT title FROM notes LIMIT 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(title, "Keep");
+    }
+
+    /// A database written by v8, before money moved to integer minor units.
+    fn pre009_fixture(path: &Path) {
+        let conn = Connection::open(path).expect("pre-0009 open");
+        conn.execute_batch(HISTORY_DDL).expect("history table");
+        for migration in MIGRATIONS.iter().filter(|m| m.version < 9) {
+            conn.execute_batch(migration.sql)
+                .unwrap_or_else(|e| panic!("apply {}: {e}", migration.name));
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at)
+                 VALUES (?1, ?2, datetime('now'))",
+                params![migration.version, migration.name],
+            )
+            .expect("record migration");
+        }
+        conn.execute_batch(
+            "             INSERT INTO platforms (id, status) VALUES ('p1', 'active');
+             INSERT INTO work_sessions (platform_id, started_at, duration_mins, focus_mode)
+                 VALUES ('p1', '2026-01-01 00:00:00', 16, 0);
+             INSERT INTO payouts (platform_id, paid_at, amount_usd, settled_inr) VALUES
+                 ('p1', '2026-01-01 00:00:00', 0.1, 0.1),
+                 ('p1', '2026-01-02 00:00:00', 0.2, 0.2),
+                 ('p1', '2026-01-03 00:00:00', 19.99, 19.99),
+                 ('p1', '2026-01-04 00:00:00', 1234.56, 1234.56),
+                 ('p1', '2026-01-05 00:00:00', 0.0, 0.0),
+                 ('p1', '2026-01-06 00:00:00', 0.01, NULL);
+             UPDATE user_preferences SET monthly_earnings_target = 19.99 WHERE id = 1;
+             INSERT INTO workspace_sites
+                 (id, name, url, category, role, created_at, target_rate)
+                 VALUES ('site', 'Site', 'https://example.com', 'dev', 'work',
+                         '2026-01-01 00:00:00', 1234.56);",
+        )
+        .expect("legacy money data");
+    }
+
+    fn no_foreign_key_violations(conn: &Connection) {
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        assert!(
+            rows.next().unwrap().is_none(),
+            "foreign_key_check must be empty"
+        );
+    }
+
+    #[test]
+    fn money_migration_converts_legacy_real_amounts_exact() {
+        let dir = unique_temp_dir("money-migration");
+        let path = dir.join(DB_FILE);
+        pre009_fixture(&path);
+        let conn = open(&path).expect("open pre-0009 database");
+        assert_eq!(schema_version(&conn).unwrap(), 8);
+
+        assert_eq!(
+            migrate(&conn).expect("migrate to minor units"),
+            latest_version()
+        );
+        assert_eq!(schema_version(&conn).unwrap(), 9);
+
+        let amounts: Vec<Option<i64>> = conn
+            .prepare("SELECT amount_usd_cents FROM payouts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            amounts,
+            vec![
+                Some(10),
+                Some(20),
+                Some(1999),
+                Some(123456),
+                Some(0),
+                Some(1)
+            ]
+        );
+        let settled: Vec<Option<i64>> = conn
+            .prepare("SELECT settled_inr_paise FROM payouts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            settled,
+            vec![Some(10), Some(20), Some(1999), Some(123456), Some(0), None],
+            "0.1/0.2/19.99/1234.56/0.0 convert exactly and NULL stays NULL"
+        );
+        let types: Vec<String> = conn
+            .prepare("SELECT typeof(amount_usd_cents) FROM payouts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            types.iter().all(|kind| kind == "integer"),
+            "all USD amounts must be stored as INTEGER: {types:?}"
+        );
+        let null_type: String = conn
+            .query_row(
+                "SELECT typeof(settled_inr_paise) FROM payouts WHERE settled_inr_paise IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(null_type, "null");
+
+        let monthly: i64 = conn
+            .query_row(
+                "SELECT monthly_earnings_target_minor FROM user_preferences WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(monthly, 1999);
+        let rate: i64 = conn
+            .query_row(
+                "SELECT target_rate_minor FROM workspace_sites WHERE id = 'site'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rate, 123456);
+        let has_old_column = has_column(&conn, "payouts", "amount_usd").unwrap();
+        assert!(!has_old_column, "legacy REAL column must be gone");
+
+        let indexes: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
+                 ('idx_payouts_platform', 'idx_payouts_paid', 'idx_workspace_sites_role')",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            indexes.len(),
+            3,
+            "money rebuild must restore its indexes: {indexes:?}"
+        );
+        let view_rate: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT total_usd_cents, usd_cents_per_hr, unbilled_mins
+                 FROM platform_rates WHERE platform_id = 'p1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(view_rate.0, 125486);
+        assert_eq!(
+            view_rate.1, 470573,
+            "view uses half-up integer rate math under SQLite integer division"
+        );
+        assert_eq!(
+            view_rate.2, 0,
+            "a payout dated after every session leaves nothing unbilled"
+        );
+
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        no_foreign_key_violations(&conn);
+    }
+
+    #[test]
+    fn restore_upgrades_pre_0009_backup_safely() {
+        let dir = unique_temp_dir("restore-money");
+        let backup_path = dir.join("pre-0009-backup.db");
+        pre009_fixture(&backup_path);
+        {
+            let backup_conn = open(&backup_path).expect("open pre-0009 backup");
+            assert_eq!(schema_version(&backup_conn).unwrap(), 8);
+        }
+
+        let db_path = dir.join(DB_FILE);
+        initialize(&db_path).expect("initialize live database");
+        let report = restore_backup(&db_path, &backup_path).expect("restore pre-0009 backup");
+        assert_eq!(report.schema_version, latest_version());
+        let safety = PathBuf::from(report.safety_backup.expect("safety backup created"));
+        assert!(safety.is_file(), "pre-restore safety backup must exist");
+
+        let conn = open(&db_path).expect("open restored database");
+        assert_eq!(schema_version(&conn).unwrap(), latest_version());
+        let total: i64 = conn
+            .query_row("SELECT SUM(amount_usd_cents) FROM payouts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 10 + 20 + 1999 + 123456 + 1);
+        let settled: Vec<Option<i64>> = conn
+            .prepare("SELECT settled_inr_paise FROM payouts ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            settled,
+            vec![Some(10), Some(20), Some(1999), Some(123456), Some(0), None]
+        );
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        no_foreign_key_violations(&conn);
     }
 }

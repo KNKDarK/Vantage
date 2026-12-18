@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dashboard } from "../lib/types";
 import { api, errorText } from "../lib/api";
-import { inr, mins, mmss, titleCase, usd } from "../lib/format";
+import { mins, mmss, titleCase } from "../lib/format";
+import { formatMinorUnits } from "../lib/money";
 import { categoryLabel } from "../lib/schedule";
 import { audio } from "../lib/audio";
 import { rankName, type Currency } from "../lib/cockpit";
@@ -184,7 +185,6 @@ export default function CommandBar({
   }, [start]);
 
   const totalMins = data.kpis.totalMins;
-  const usdPerHr = totalMins > 0 ? data.kpis.totalUsd / (totalMins / 60) : 0;
   const xpPct = Math.min(100, (operator.xp / operator.xpMax) * 100);
 
   return (
@@ -231,9 +231,13 @@ export default function CommandBar({
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
             <span>
               YIELD:{" "}
-              {currency === "USD" ? usd(data.kpis.totalUsd) : inr(data.kpis.totalInr)}{" "}
+              {currency === "USD"
+                ? formatMinorUnits(data.kpis.totalUsdCents, "USD")
+                : formatMinorUnits(data.kpis.totalInrPaise, "INR")}{" "}
               <span className="text-emerald-200/70">
-                ({currency === "USD" ? usd(usdPerHr) : inr(data.kpis.blendedInrPerHr)}/hr)
+                ({currency === "USD"
+                  ? formatMinorUnits(data.kpis.usdCentsPerHr, "USD")
+                  : formatMinorUnits(data.kpis.blendedInrPaisePerHr, "INR")}/hr)
               </span>
             </span>
           </button>

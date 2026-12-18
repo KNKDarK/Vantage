@@ -24,11 +24,16 @@ export function multiplierFor(streak: number): number {
   return streak >= 7 ? 1.5 : 1;
 }
 
+function usdCentsToXp(cents: number): number {
+  if (!Number.isSafeInteger(cents) || cents <= 0) return 0;
+  return Number((BigInt(cents) * 15n + 50n) / 100n);
+}
+
 // Seed the operator score from the ledger that already exists, so a fresh
 // install does not start at absolute zero after months of tracked work.
 export function seedXp(d: Dashboard): number {
   const pipeline = d.pipeline.reduce((sum, row) => sum + row.count * 25, 0);
-  const earned = d.kpis.totalMins * 3 + d.kpis.totalUsd * 15 + pipeline;
+  const earned = d.kpis.totalMins * 3 + usdCentsToXp(d.kpis.totalUsdCents) + pipeline;
   return Math.max(0, Math.round(earned));
 }
 

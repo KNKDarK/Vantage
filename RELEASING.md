@@ -7,7 +7,7 @@ published installers in agreement.
 
 Use [Semantic Versioning](https://semver.org/):
 
-- **Patch** (`0.2.1`): bug fixes only.
+- **Patch** (`0.2.2`): bug fixes only.
 - **Minor** (`0.3.0`): new features, no breaking data changes.
 - **Major** (`1.0.0`): a data migration that cannot roll back, or a change
   that breaks the database or CLI contract.
@@ -56,10 +56,10 @@ and install the NSIS setup once.
 
 ```bash
 git add -A
-git commit -m "chore(release): v0.2.0"
-git tag -a v0.2.0 -m "Vantage v0.2.0"
+git commit -m "chore(release): v0.2.2"
+git tag -a v0.2.2 -m "Vantage v0.2.2"
 git push origin main
-git push origin v0.2.0
+git push origin v0.2.2
 ```
 
 The tag push starts `.github/workflows/release.yml`. It repeats the checks,

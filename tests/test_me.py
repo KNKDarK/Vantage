@@ -407,6 +407,26 @@ class FreshInstallTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_load_config_rejects_corrupt_json_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with data_env(Path(tmp)):
+                cfg_path = me.config_path()
+                malformed = b'{"model_path": "unfinished"'
+                cfg_path.write_bytes(malformed)
+                with self.assertRaises(me.ConfigError) as caught:
+                    me.load_config()
+                message = str(caught.exception)
+                self.assertIn("config.json", message)
+                self.assertIn("will not overwrite", message)
+                self.assertEqual(cfg_path.read_bytes(), malformed)
+
+                not_an_object = b"[]"
+                cfg_path.write_bytes(not_an_object)
+                with self.assertRaises(me.ConfigError) as caught:
+                    me.load_config()
+                self.assertIn("JSON object", str(caught.exception))
+                self.assertEqual(cfg_path.read_bytes(), not_an_object)
+
     def test_schema_exposes_everything_the_desktop_needs(self):
         with tempfile.TemporaryDirectory() as tmp:
             with data_env(Path(tmp)):

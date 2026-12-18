@@ -33,9 +33,12 @@ Both Rust (`db::open`) and Python (`me.get_db`) open SQLite with:
 `migrations/*.sql` is the single source of truth:
 - `0001_baseline.sql`: Core tables (`platforms`, `work_sessions`, `payouts`, `pipeline_logs`, `daily_targets`, `notes`), `notes_fts` (FTS5 virtual table + insert/delete/update triggers), and default platform/target rows.
 - `0002_platform_blocker.sql`: Adds `platforms.blocker`.
-- `0008_query_indexes.sql`: Adds indexes for session dates, platform lookups, payout dates, pipeline dates, note type and date, and workspace site role. Read-side only; no data changes.
 - `0003_platform_rates_and_schedule.sql`: Creates `platform_rates` view, `weekly_schedule` table (Mon–Sun defaults), `app_meta` table, and `freelance`/`bugbounty` platform rows.
 - `0004_todos_rewards_and_preferences.sql`: Creates `todos`, `operator_state` (XP, `visit_days`, debrief state, `localstorage_migrated`), and `user_preferences` (`currency`, `timezone`, `sound_enabled`).
+- `0005_onboarding_preferences.sql`: Adds onboarding and preference fields to `user_preferences` (`theme`, `week_start_day`, `productivity_goal_hours`, `preferred_categories`, `preferred_platforms`, `onboarding_completed`), creates `workspace_profile` and `workspace_sites`, and marks existing databases with data as onboarded.
+- `0006_onboarding_profile_and_goals.sql`: Adds profile, notification, focus-session and goal fields (`display_name`, `language`, `country`, `date_format`, `notification_enabled`, `focus_session_mins`, `monthly_earnings_target`).
+- `0007_operator_gate_and_workspace_matrix.sql`: Recreates the workspace tables if missing, adds `operator_pin_salt` and `operator_pin_verifier`, and adds workspace matrix fields (`currency`, `weekly_target_hours`, `energy_matrix`, `target_rate`).
+- `0008_query_indexes.sql`: Adds indexes for session dates, platform lookups, payout dates, pipeline dates, note type and date, and workspace site role. Read-side only; no data changes.
 - `0009_money_minor_units.sql`: Rebuilds `payouts`, `user_preferences`, and `workspace_sites` with integer minor-unit columns (`amount_usd_cents`, `settled_inr_paise`, `monthly_earnings_target_minor`, `target_rate_minor`), recreates their indexes, and recreates `platform_rates` with integer half-up hourly rates. Legacy `REAL` amounts convert with `CAST(ROUND(col * 100.0) AS INTEGER)` and NULL stays NULL.
 
 Applied versions are tracked in `schema_migrations`. Pre-migration legacy databases (`%LOCALAPPDATA%\me\me.db`) are inspected and baselined at version 1 or 2 without replaying `0001_baseline.sql`; unrecognised databases are refused untouched.

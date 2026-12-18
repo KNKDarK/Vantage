@@ -92,6 +92,10 @@ class SchemaError(RuntimeError):
     """The database cannot be initialised or upgraded safely."""
 
 
+class ConfigError(RuntimeError):
+    """config.json cannot be parsed safely and must not be overwritten."""
+
+
 def _base_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA")
@@ -518,11 +522,18 @@ def load_config() -> dict:
     cfg_path = ensure_config_file()
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        merged = dict(DEFAULT_CONFIG)
-        merged.update(data)
-        return merged
-    except Exception:
-        return dict(DEFAULT_CONFIG)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(
+            f"Could not parse {cfg_path}: {exc}. Fix or remove this file; Vantage will not overwrite it."
+        ) from exc
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"Could not parse {cfg_path}: config.json must contain a JSON object. "
+            "Fix or remove this file; Vantage will not overwrite it."
+        )
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(data)
+    return merged
 
 
 class VantageConnection(sqlite3.Connection):

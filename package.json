@@ -1,7 +1,7 @@
 {
   "name": "vantage",
   "private": false,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Local-first Windows productivity and earnings tracker built with React, Tauri v2 and SQLite.",
   "repository": {
     "type": "git",

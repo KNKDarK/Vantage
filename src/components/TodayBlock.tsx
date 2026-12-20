@@ -380,8 +380,11 @@ function WeekDayCard({
   const [selectedCategory, setSelectedCategory] = useState(day.category);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
-  const dayRef = useRef(day);
-  dayRef.current = day;
+  const savedRef = useRef({
+    category: day.category,
+    focusPlan: day.focusPlan,
+    blockMins: day.blockMins,
+  });
   const draftRef = useRef<ScheduleDayDraft>({
     category: day.category,
     plan: day.focusPlan,
@@ -392,92 +395,84 @@ function WeekDayCard({
     plan: day.focusPlan,
     blockMins: day.blockMins,
   });
-  const queueRef = useRef<Promise<void>>(Promise.resolve());
-  const statusRef = useRef(status);
-  statusRef.current = status;
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
 
   // Sync external/server updates without clobbering a locally edited field.
   useEffect(() => {
     const previous = prevDayRef.current;
-    const next = {
-      category: day.category,
-      plan: day.focusPlan,
-      blockMins: day.blockMins,
-    };
     if (day.category !== previous.category) {
+      savedRef.current.category = day.category;
       setSelectedCategory((current) => {
         if (current !== previous.category) return current;
-        draftRef.current = { ...draftRef.current, category: next.category };
-        return next.category;
+        draftRef.current = { ...draftRef.current, category: day.category };
+        return day.category;
       });
     }
     if (day.focusPlan !== previous.plan) {
+      savedRef.current.focusPlan = day.focusPlan;
       setPlan((current) => {
         if (current !== previous.plan) return current;
-        draftRef.current = { ...draftRef.current, plan: next.plan };
-        return next.plan;
+        draftRef.current = { ...draftRef.current, plan: day.focusPlan };
+        return day.focusPlan;
       });
     }
     if (day.blockMins !== previous.blockMins) {
+      savedRef.current.blockMins = day.blockMins;
       setBlockMins((current) => {
-        const previousText = String(previous.blockMins);
-        if (current !== previousText) return current;
-        const nextText = String(next.blockMins);
+        if (current !== String(previous.blockMins)) return current;
+        const nextText = String(day.blockMins);
         draftRef.current = { ...draftRef.current, blockMins: nextText };
         return nextText;
       });
     }
-    prevDayRef.current = next;
+    prevDayRef.current = {
+      category: day.category,
+      plan: day.focusPlan,
+      blockMins: day.blockMins,
+    };
   }, [day.category, day.focusPlan, day.blockMins]);
 
-  const commitPatch = useCallback(
-    (patch: ScheduleDayPatch): Promise<void> => {
-      const run = async () => {
-        setStatus("saving");
-        setError(null);
-        try {
-          await onUpdateDay(day.dayIdx, patch);
-          setStatus("saved");
-        } catch (err) {
-          const message =
-            err instanceof Error && err.message
-              ? err.message
-              : typeof err === "string" && err
-                ? err
-                : "Could not save changes.";
-          setError(message);
-          setStatus("error");
-          throw err;
-        }
-      };
-      const next = queueRef.current.then(run, run);
-      queueRef.current = next.catch(() => undefined);
-      return next;
-    },
-    [day.dayIdx, onUpdateDay]
-  );
-
-  const flushDraft = useCallback(async (): Promise<boolean> => {
-    const result = buildDayPatch(dayRef.current, draftRef.current);
-    if (result.error) {
-      setError(result.error);
-      setStatus("error");
-      return false;
-    }
-    if (!result.patch) {
-      if (statusRef.current === "error") {
-        setError(null);
-        setStatus("idle");
+  // One serialized chain per card: a flush waits for earlier saves, then
+  // compares the draft with the last saved values, so blur + close never send
+  // the same patch twice.
+  const flushDraft = useCallback((): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      const result = buildDayPatch(savedRef.current, draftRef.current);
+      if (result.error) {
+        setError(result.error);
+        setStatus("error");
+        return false;
       }
-      return true;
-    }
-    try {
-      await commitPatch(result.patch);
-      return true;
-    } catch {
-      return false;
-    }
-  }, [commitPatch]);
+      if (!result.patch) {
+        // Keep a "saved" status from an earlier queued flush; clear only errors.
+        setError(null);
+        setStatus((current) => (current === "error" ? "idle" : current));
+        return true;
+      }
+      const patch = result.patch;
+      setStatus("saving");
+      setError(null);
+      try {
+        await onUpdateDay(day.dayIdx, patch);
+        Object.assign(savedRef.current, patch);
+        setStatus("saved");
+        return true;
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : typeof err === "string" && err
+              ? err
+              : "Could not save changes.";
+        setError(message);
+        setStatus("error");
+        return false;
+      }
+    };
+    const next = saveChainRef.current.then(run, run);
+    saveChainRef.current = next;
+    return next;
+  }, [day.dayIdx, onUpdateDay]);
 
   useEffect(() => {
     registerFlush(day.dayIdx, flushDraft);
@@ -493,9 +488,6 @@ function WeekDayCard({
     draftRef.current = { ...draftRef.current, category: next };
     setSelectedCategory(next);
     markEditing();
-    if (next !== dayRef.current.category) {
-      void commitPatch({ category: next }).catch(() => undefined);
-    }
   }
 
   const category = meta(selectedCategory);
@@ -531,6 +523,7 @@ function WeekDayCard({
       <select
         value={selectedCategory}
         onChange={(e) => changeCategory(e.target.value)}
+        onBlur={() => void flushDraft()}
         aria-label={`${day.dayName} category`}
         className={`week-plan-select h-7 w-full min-w-0 cursor-pointer border border-white/10 bg-[#131c2e]/75 px-1.5 font-mono text-[10px] font-bold uppercase tracking-wider outline-none transition focus:border-cyan-400/50 ${category.text}`}
       >
@@ -592,7 +585,7 @@ function WeekDayCard({
         ) : status === "saved" ? (
           <span className="text-emerald-300">Saved</span>
         ) : (
-          <span className="text-slate-600">Auto-save</span>
+          <span className="text-slate-600">Saves on blur</span>
         )}
       </div>
     </div>

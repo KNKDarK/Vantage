@@ -167,6 +167,12 @@ test("flush-on-close patch logic combines dirty fields and blocks invalid drafts
     }
   );
 
+  assert.deepEqual(
+    buildDayPatch(saved, { category: "dev", plan: "   ", blockMins: "200" }),
+    { patch: { focusPlan: "" }, error: null },
+    "clearing the focus plan is saved instead of silently ignored"
+  );
+
   const blank = buildDayPatch(saved, { category: "dev", plan: "Original plan", blockMins: "" });
   assert.equal(blank.patch, null);
   assert.match(blank.error, /required/i);

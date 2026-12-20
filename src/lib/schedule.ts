@@ -163,24 +163,24 @@ export type DayPatchResult = {
 };
 
 // Builds the single patch flushed on blur/close from the current card draft.
-export function buildDayPatch(day: ScheduleDay, draft: ScheduleDayDraft): DayPatchResult {
+export function buildDayPatch(
+  saved: Pick<ScheduleDay, "category" | "focusPlan" | "blockMins">,
+  draft: ScheduleDayDraft
+): DayPatchResult {
   if (!isScheduleCategory(draft.category)) {
     return { patch: null, error: "Choose a valid category." };
   }
   const patch: ScheduleDayPatch = {};
-  if (draft.category !== day.category) patch.category = draft.category;
+  if (draft.category !== saved.category) patch.category = draft.category;
 
   const plan = draft.plan.trim();
-  if (plan && plan !== day.focusPlan) patch.focusPlan = plan;
+  if (plan !== saved.focusPlan) patch.focusPlan = plan;
 
   const parsed = parseBlockMins(draft.blockMins);
   if (!parsed.ok) {
-    if (draft.blockMins.trim() !== String(day.blockMins)) {
-      return { patch: null, error: parsed.error };
-    }
-  } else if (parsed.value !== day.blockMins) {
-    patch.blockMins = parsed.value;
+    return { patch: null, error: parsed.error };
   }
+  if (parsed.value !== saved.blockMins) patch.blockMins = parsed.value;
 
   return {
     patch: Object.keys(patch).length > 0 ? patch : null,

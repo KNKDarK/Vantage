@@ -5515,17 +5515,6 @@ fn is_allowed_navigation_url(url: &tauri::Url) -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_crash_logger();
-    // Before the webview opens, carry the 0.1.0 localStorage over to the new
-    // identifier folder. The SQLite database folder does not change.
-    #[cfg(windows)]
-    if let Err(error) = migrate_legacy_webview_profile(&local_app_data_base()) {
-        // Startup continues with an empty profile; the next start retries. The
-        // log line gives the user something to attach to an issue.
-        let _ = write_crash_report(
-            &data_dir(),
-            &format!("webview profile copy failed: {error}"),
-        );
-    }
     tauri::Builder::default()
         // Must be registered first: a second launch hands its args to this
         // instance and exits, instead of racing the first for WebView2.
@@ -5537,6 +5526,19 @@ pub fn run() {
             }
         }))
         .setup(|app| {
+            // Plugin setup (including the single-instance guard above) runs
+            // before this hook. Carry the 0.1.0 localStorage over to the new
+            // identifier folder before the first webview opens. The SQLite
+            // database folder does not change.
+            #[cfg(windows)]
+            if let Err(error) = migrate_legacy_webview_profile(&local_app_data_base()) {
+                // Startup continues with an empty profile; the next start retries.
+                // The log line gives the user something to attach to an issue.
+                let _ = write_crash_report(
+                    &data_dir(),
+                    &format!("webview profile copy failed: {error}"),
+                );
+            }
             // Tauri resolves the platform data directory (%LOCALAPPDATA% on
             // Windows); Vantage keeps its own folder inside it.
             if let Ok(base) = app.path().local_data_dir() {
@@ -5712,6 +5714,63 @@ mod tests {
             stdout.contains(&format!("Legacy folder:  {}", rust_legacy.display())),
             "{stdout}"
         );
+    }
+
+    #[test]
+    fn data_dir_honors_vantage_data_dir_and_blank_falls_back() {
+        match std::env::var("VANTAGE_TEST_DATA_DIR_MODE").as_deref() {
+            Ok("override") => {
+                let expected = PathBuf::from(
+                    std::env::var_os("VANTAGE_TEST_EXPECTED_DIR").expect("expected dir is set"),
+                );
+                let dir = data_dir();
+                assert_eq!(dir, expected);
+                assert_eq!(dir.join(db::DB_FILE), expected.join(db::DB_FILE));
+                assert_eq!(dir.join(db::CONFIG_FILE), expected.join(db::CONFIG_FILE));
+                assert_eq!(db::backups_dir(&dir), expected.join("backups"));
+                assert_eq!(dir.join("exports"), expected.join("exports"));
+                assert_eq!(dir.join("logs"), expected.join("logs"));
+                let report = write_crash_report(&dir, "env override test").expect("crash report");
+                assert!(
+                    report.starts_with(expected.join("logs")),
+                    "{}",
+                    report.display()
+                );
+                let _ = fs::remove_dir_all(&expected);
+                return;
+            }
+            Ok("blank") => {
+                let expected = local_app_data_base().join(db::APP_DIR_NAME);
+                assert_eq!(data_dir(), expected);
+                return;
+            }
+            _ => {}
+        }
+
+        let base = db::unique_temp_dir("data-dir-env");
+        let expected = base.join("Vantage 用户");
+        let exe = std::env::current_exe().expect("test binary path");
+        let name = "tests::data_dir_honors_vantage_data_dir_and_blank_falls_back";
+        let override_run = Command::new(&exe)
+            .arg("--exact")
+            .arg(name)
+            .arg("--nocapture")
+            .env("VANTAGE_TEST_DATA_DIR_MODE", "override")
+            .env("VANTAGE_TEST_EXPECTED_DIR", &expected)
+            .env("VANTAGE_DATA_DIR", format!("  {}  ", expected.display()))
+            .status()
+            .expect("run override case");
+        assert!(override_run.success(), "trimmed override case failed");
+        let blank_run = Command::new(&exe)
+            .arg("--exact")
+            .arg(name)
+            .arg("--nocapture")
+            .env("VANTAGE_TEST_DATA_DIR_MODE", "blank")
+            .env("VANTAGE_DATA_DIR", " \t ")
+            .status()
+            .expect("run blank case");
+        assert!(blank_run.success(), "blank override case failed");
+        let _ = fs::remove_dir_all(&base);
     }
 
     fn repo_root() -> PathBuf {

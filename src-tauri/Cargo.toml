@@ -1,6 +1,6 @@
 [package]
 name = "vantage"
-version = "0.2.2"
+version = "0.5.0"
 description = "Vantage - local-first personal command center"
 edition = "2021"
 license = "MIT"
@@ -13,10 +13,15 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 reqwest = { version = "0.12", features = ["json", "blocking"] }
 jiff = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+getrandom = "0.2"

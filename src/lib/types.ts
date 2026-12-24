@@ -14,13 +14,16 @@ export type PlatformRate = {
   /** Exact integer minor units (USD cents / INR paise) from the Rust IPC. */
   totalUsdCents: number;
   totalInrPaise: number;
+  totalNetInrPaise: number;
   usdCentsPerHr: number;
   inrPaisePerHr: number;
+  effectiveInrPaisePerHr: number;
   /** Legacy display-only decimal views derived from the integer fields above. */
   totalUsd: number;
   totalInr: number;
   usdPerHr: number;
   inrPerHr: number;
+  effectiveInrPerHr: number;
   unbilledMins: number;
 };
 
@@ -257,6 +260,13 @@ export type RestoreReport = {
   tableCounts: TableCount[];
 };
 
+export type AiPrompts = {
+  eveningDigestPrompt: string;
+  weeklyDebriefPrompt: string;
+  defaultEveningDigestPrompt: string;
+  defaultWeeklyDebriefPrompt: string;
+};
+
 export type ExportReport = {
   format: string;
   path: string;
@@ -348,6 +358,10 @@ export type ExportPayout = {
   paidAt: string;
   amountUsdCents: number;
   settledInrPaise: number | null;
+  grossAmount: number | null;
+  feeAmount: number;
+  fxRate: number | null;
+  netInr: number | null;
 };
 
 export type ExportPipelineLog = {

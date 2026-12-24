@@ -4,6 +4,25 @@ All notable changes to Vantage are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-24
+
+### Added
+- SQLite concurrency hardening: both Rust and Python open `vantage.db` with `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`. Backup retention pruning keeps the 10 newest backups and always protects `pre-*` safety backups.
+- Payout FX/fee snapshots: payouts can store `gross`, `fee`, `fx`, and `net_inr` (migration `0010_fx_fee_snapshots_effhrate.sql`), and the recreated `platform_rates` view adds `total_net_inr_paise` and `effective_inr_paise_per_hr`. The platform board shows an `EFF ₹/hr` badge.
+- Indian Financial Year (April 1 to March 31) CSV export: `me.py export --format csv --fy FY2026-27` and the export UI filter date-bearing rows (`work_sessions`, `payouts`, `pipeline_logs`, `notes`).
+- System tray menu with focus timer sync, and a global quick-capture shortcut (`Ctrl+Shift+V` / `Cmd+Shift+V`).
+- Python CLI commands `me.py log <mins> <summary>` and `me.py note <text>` for quick sessions and notes.
+- Optional password-encrypted backups (`.db.enc`): PBKDF2-HMAC-SHA256 key derivation, HMAC-SHA256 CTR keystream and authentication tag. Rust commands `create_encrypted_backup` / `restore_encrypted_backup` and `me.py backup --encrypt` / `me.py restore <path> --decrypt`. In `me.py` the password comes from `getpass` or `VANTAGE_BACKUP_PASSWORD`; it is never stored in config or logs.
+- Customizable Local AI prompts: optional `evening_digest_prompt` and `weekly_debrief_prompt` in `config.json` override the built-in defaults. The Data Vault modal edits both prompts, with a per-prompt reset to default. An empty or missing value falls back to the built-in default.
+- Data Vault modal: create an encrypted backup with a password prompt. The password is not persisted in React state or `localStorage`.
+
+### Changed
+- `prune_backups` in Rust and Python includes `.db.enc` files and never deletes `pre-*` safety backups.
+- `docs/DATABASE.md` and `config.example.json` document the FX/fee snapshot columns, the effective hourly rate columns, and the optional AI prompt keys.
+
+### Fixed
+- Windows backup tests no longer fail when `os.fsync` runs on a read-only file handle.
+
 ## [0.2.2] - 2026-12-18
 
 ### Added

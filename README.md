@@ -21,7 +21,7 @@ Download the latest installer from the [releases page](https://github.com/KNKDar
 Check the checksum before you run the file:
 
 ```powershell
-Get-FileHash .\Vantage_0.2.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Vantage_0.5.0_x64-setup.exe -Algorithm SHA256
 ```
 
 **Requirements:** Windows 10 or later, with the Microsoft Edge WebView2 runtime. Windows 11 includes it. Most Windows 10 systems include it too.
@@ -44,8 +44,9 @@ Get-FileHash .\Vantage_0.2.0_x64-setup.exe -Algorithm SHA256
 
 ## Key Features
 
-- **Core desktop & CLI workflows**: 7-day weekly planning, focus timer, work-session logging, platform board & blockers, pipeline counters, USD/INR payout tracking, and FTS5-searchable notes/timeline.
-- **Data reliability**: WAL-safe SQLite backups, integrity validation (`PRAGMA integrity_check`), safe restoration with pre-restore safety backups, structured JSON export, and RFC-4180 CSV exports.
+- **Core desktop & CLI workflows**: 7-day weekly planning, focus timer, work-session logging, system tray menu with focus timer sync, global quick-capture shortcut (`Ctrl+Shift+V` / `Cmd+Shift+V`), platform board & blockers, pipeline counters, USD/INR payout tracking with FX/fee snapshots and an effective hourly rate (`EFF ₹/hr`) badge, and FTS5-searchable notes/timeline.
+- **Data reliability**: WAL-safe SQLite backups with retention pruning (keeps the 10 newest and protects `pre-*` safety backups), optional password-encrypted backups (`.db.enc`), integrity validation (`PRAGMA integrity_check`), safe restoration with pre-restore safety backups, structured JSON export, RFC-4180 CSV exports, and Indian Financial Year (April to March) CSV export.
+- **Custom AI prompts**: optional `evening_digest_prompt` and `weekly_debrief_prompt` in `config.json`, editable in the Data Vault modal with reset to default.
 - **Persistent state & preferences**: SQLite-backed todos, XP/level/streak rewards, weekly debriefs, currency (`USD`/`INR`), and timezone preferences (with automatic one-time migration from `localStorage`).
 - **Offline & zero-dependency runtime**: No Python, database setup, cloud account, or AI model is required to run the Windows desktop app.
 
@@ -117,11 +118,17 @@ python me.py status
 python me.py paths
 python me.py validate
 python me.py backup
+python me.py backup --encrypt
+python me.py restore backups/vantage-backup-<ts>.db.enc --decrypt
 python me.py export --format json
-python me.py export --format csv
+python me.py export --format csv --fy FY2026-27
 python me.py prefs --currency INR --timezone Asia/Kolkata
 python me.py todos list
+python me.py log 45 "Built the export filter" --platform freelance
+python me.py note "Check the payout FX rate"
 ```
+
+Encrypted backups use a password from an interactive prompt (`getpass`) or the `VANTAGE_BACKUP_PASSWORD` environment variable. The password is never stored in `config.json`, logs, or command-line arguments.
 
 ## Optional Local AI Setup
 
@@ -129,7 +136,8 @@ AI features (Evening Digest and Sunday Weekly Debrief) are completely optional. 
 1. Copy `config.example.json` to `%LOCALAPPDATA%\Vantage\config.json` (or edit the auto-created `config.json`).
 2. Set `llama_server_bin` to your local `llama-server.exe` path and `model_path` to a local `.gguf` model.
 3. Vantage finds the GPU with the most video memory. It reads the real size from the display driver, because the Windows summary value stops at about 4 GB and hides a bigger card. If the card has 2 GB or more, and the model file fits in it, Vantage starts `llama-server` with `--n-gpu-layers 99`. A smaller card, or no card, keeps the model on the CPU. To choose the layers yourself, add `--n-gpu-layers N` to `llama_extra_args`; your value is used as it is.
-4. By default, Vantage only contacts `http://127.0.0.1:8080`. When no server or model is configured, all non-AI features continue working normally.
+4. Optional: set `evening_digest_prompt` and/or `weekly_debrief_prompt` in `config.json` to replace the built-in prompts. You can also edit and reset them in the Data Vault modal. Leave a value empty or omit it to use the built-in default.
+5. By default, Vantage only contacts `http://127.0.0.1:8080`. When no server or model is configured, all non-AI features continue working normally.
 
 ## Documentation
 

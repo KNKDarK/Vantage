@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api, errorText } from "./lib/api";
 import OperatorLogin from "./components/OperatorLogin";
 import WorkspaceSetup from "./components/WorkspaceSetup";
@@ -45,10 +46,11 @@ import TodoList from "./components/TodoList";
 import NotesTimeline from "./components/NotesTimeline";
 import DataVaultModal from "./components/DataVaultModal";
 import { LogWorkModal, PayoutModal, QuickNoteModal } from "./components/Modals";
+import QuickCapture from "./components/QuickCapture";
 import { Floaters, Toasts, type Floater } from "./components/ui";
 import { Spinner } from "./components/icons";
 
-type ModalKind = "work" | "payout" | "note" | "vault" | null;
+type ModalKind = "work" | "payout" | "note" | "vault" | "capture" | null;
 
 const UNFINISHED_STATUSES = new Set(["pending", "assessment"]);
 
@@ -137,6 +139,24 @@ export default function App() {
   useEffect(() => {
     if (sessionActive) void refresh();
   }, [refresh, sessionActive]);
+
+  // Global quick-capture hotkey (registered in Rust) opens the capture modal.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    void listen("quick-capture", () => setModal("capture"))
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // Outside the desktop shell, global hotkey events are unavailable.
+      });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // Report a legacy `%LOCALAPPDATA%\me` database that was left alone because
   // both locations exist. Informational only; the dashboard still loads.
@@ -769,6 +789,14 @@ export default function App() {
           onSaved={absorb}
           notify={notify}
           onEarn={award}
+        />
+      ) : null}
+      {modal === "capture" ? (
+        <QuickCapture
+          onClose={() => setModal(null)}
+          notify={notify}
+          onTodoSaved={(next) => setTodos(next)}
+          onNoteSaved={absorb}
         />
       ) : null}
       <DataVaultModal

@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { isValidTimezone } from "../lib/format";
-import type { BackupEntry, GpuStatus, UserPreferences, ValidationReport } from "../lib/types";
+import { financialYearOptions } from "../lib/financialYear";
+import type {
+  AiPrompts,
+  BackupEntry,
+  GpuStatus,
+  UserPreferences,
+  ValidationReport,
+} from "../lib/types";
 import type { Currency } from "../lib/cockpit";
 
 type Props = {
@@ -22,6 +29,9 @@ const TIMEZONE_PRESETS = [
   { value: "Europe/London", label: "Europe/London (UK)" },
 ];
 
+const TIMEZONE_PRESET_VALUES = new Set(TIMEZONE_PRESETS.map((p) => p.value));
+const FINANCIAL_YEAR_OPTIONS = financialYearOptions();
+
 export default function DataVaultModal({
   open,
   onClose,
@@ -33,6 +43,7 @@ export default function DataVaultModal({
   const [currency, setCurrency] = useState<Currency>(preferences.currency);
   const [timezone, setTimezone] = useState(preferences.timezone);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
+  const [financialYear, setFinancialYear] = useState("");
   const [customBackupPath, setCustomBackupPath] = useState("");
   const [confirmRestorePath, setConfirmRestorePath] = useState<string | null>(null);
   const [validation, setValidation] = useState<ValidationReport | null>(null);
@@ -40,6 +51,11 @@ export default function DataVaultModal({
   const [busy, setBusy] = useState<string | null>(null);
   const [gpu, setGpu] = useState<GpuStatus | null>(null);
   const [gpuError, setGpuError] = useState(false);
+  const [encryptOpen, setEncryptOpen] = useState(false);
+  const encryptPasswordRef = useRef<HTMLInputElement>(null);
+  const [prompts, setPrompts] = useState<AiPrompts | null>(null);
+  const [eveningPrompt, setEveningPrompt] = useState("");
+  const [weeklyPrompt, setWeeklyPrompt] = useState("");
 
   useEffect(() => {
     setCurrency(preferences.currency);
@@ -57,9 +73,21 @@ export default function DataVaultModal({
   useEffect(() => {
     if (!open) return;
     setConfirmRestorePath(null);
+    setEncryptOpen(false);
     void refreshBackups();
     let active = true;
     let inFlight = false;
+    api
+      .getAiPrompts()
+      .then((loaded) => {
+        if (!active) return;
+        setPrompts(loaded);
+        setEveningPrompt(loaded.eveningDigestPrompt);
+        setWeeklyPrompt(loaded.weeklyDebriefPrompt);
+      })
+      .catch(() => {
+        // Ignore outside desktop shell.
+      });
     const loadGpu = () => {
       if (inFlight) return;
       inFlight = true;
@@ -132,6 +160,52 @@ export default function DataVaultModal({
     }
   }
 
+  function closeEncryptedModal() {
+    if (encryptPasswordRef.current) encryptPasswordRef.current.value = "";
+    setEncryptOpen(false);
+  }
+
+  async function handleEncryptedBackup() {
+    const input = encryptPasswordRef.current;
+    const password = input?.value ?? "";
+    // Clear the uncontrolled input immediately; the password never enters state
+    // or localStorage.
+    if (input) input.value = "";
+    if (!password) {
+      notify("Enter a backup password.", "err");
+      return;
+    }
+    setBusy("encrypt");
+    try {
+      const report = await api.createEncryptedBackup(password);
+      setEncryptOpen(false);
+      setLastArtifact(
+        `Encrypted backup saved: ${report.path} (${Math.round(report.sizeBytes / 1024)} KB)`
+      );
+      notify("Encrypted backup created (.db.enc). Keep the password safe; it cannot be recovered.", "ok");
+      await refreshBackups();
+    } catch (err) {
+      notify(errorText(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function persistPrompts(evening: string, weekly: string, successMessage: string) {
+    setBusy("prompts");
+    try {
+      const updated = await api.updateAiPrompts(evening, weekly);
+      setPrompts(updated);
+      setEveningPrompt(updated.eveningDigestPrompt);
+      setWeeklyPrompt(updated.weeklyDebriefPrompt);
+      notify(successMessage, "ok");
+    } catch (err) {
+      notify(errorText(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleValidate() {
     setBusy("validate");
     try {
@@ -161,9 +235,14 @@ export default function DataVaultModal({
   async function handleExportCsv() {
     setBusy("csv");
     try {
-      const report = await api.exportCsv();
-      setLastArtifact(`CSV export (${report.totalRows} rows): ${report.directory}`);
-      notify(`Exported ${report.totalRows} rows to ${report.files.length} CSV files.`, "ok");
+      const report = await api.exportCsv(null, financialYear || null);
+      setLastArtifact(
+        `CSV export${financialYear ? ` (${financialYear})` : ""} (${report.totalRows} rows): ${report.directory}`
+      );
+      notify(
+        `Exported ${report.totalRows} rows to ${report.files.length} CSV files${financialYear ? ` for ${financialYear}` : ""}.`,
+        "ok"
+      );
     } catch (err) {
       notify(errorText(err), "err");
     } finally {
@@ -190,8 +269,6 @@ export default function DataVaultModal({
       setBusy(null);
     }
   }
-
-  const presetValues = new Set(TIMEZONE_PRESETS.map((p) => p.value));
 
   return (
     <div
@@ -301,6 +378,85 @@ export default function DataVaultModal({
             )}
           </section>
 
+          {/* Local AI prompts */}
+          <section className="border border-white/10 bg-black/50 p-3.5">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-cyan-300">
+                LOCAL AI PROMPTS
+              </h3>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
+                  void persistPrompts(eveningPrompt, weeklyPrompt, "AI prompts saved.")
+                }
+                className="cursor-pointer bg-cyan-400 px-3 py-1.5 font-display text-xs font-bold uppercase tracking-wider text-black hover:bg-cyan-300 disabled:opacity-50"
+              >
+                {busy === "prompts" ? "SAVING…" : "SAVE PROMPTS"}
+              </button>
+            </div>
+            <p className="mb-2.5 font-mono text-[11px] text-slate-400">
+              Leave a prompt empty to use the built-in default. Custom prompts replace the system
+              instructions sent to the local model.
+            </p>
+            <div className="space-y-3">
+              <label className="block space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-slate-400">EVENING DIGEST PROMPT</span>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void persistPrompts(
+                        "",
+                        weeklyPrompt,
+                        "Evening digest prompt reset to default."
+                      )
+                    }
+                    className="cursor-pointer border border-white/15 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-white disabled:opacity-50"
+                  >
+                    RESET TO DEFAULT
+                  </button>
+                </div>
+                <textarea
+                  value={eveningPrompt}
+                  disabled={busy !== null}
+                  onChange={(e) => setEveningPrompt(e.target.value)}
+                  placeholder={prompts?.defaultEveningDigestPrompt ?? "Built-in evening digest prompt"}
+                  rows={4}
+                  className="w-full resize-y border border-white/15 bg-black/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-cyan-400 disabled:opacity-50"
+                />
+              </label>
+              <label className="block space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-slate-400">WEEKLY DEBRIEF PROMPT</span>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void persistPrompts(
+                        eveningPrompt,
+                        "",
+                        "Weekly debrief prompt reset to default."
+                      )
+                    }
+                    className="cursor-pointer border border-white/15 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-white disabled:opacity-50"
+                  >
+                    RESET TO DEFAULT
+                  </button>
+                </div>
+                <textarea
+                  value={weeklyPrompt}
+                  disabled={busy !== null}
+                  onChange={(e) => setWeeklyPrompt(e.target.value)}
+                  placeholder={prompts?.defaultWeeklyDebriefPrompt ?? "Built-in weekly debrief prompt"}
+                  rows={4}
+                  className="w-full resize-y border border-white/15 bg-black/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-cyan-400 disabled:opacity-50"
+                />
+              </label>
+            </div>
+          </section>
+
           {/* Preferences */}
           <section className="border border-white/10 bg-black/50 p-3.5">
             <h3 className="mb-2.5 font-mono text-xs font-bold uppercase tracking-wider text-cyan-300">
@@ -322,7 +478,7 @@ export default function DataVaultModal({
               <label className="space-y-1 text-xs">
                 <span className="block font-mono text-[11px] text-slate-400">TIMEZONE</span>
                 <select
-                  value={presetValues.has(timezone) ? timezone : "__custom__"}
+                  value={TIMEZONE_PRESET_VALUES.has(timezone) ? timezone : "__custom__"}
                   onChange={(e) => {
                     if (e.target.value !== "__custom__") setTimezone(e.target.value);
                   }}
@@ -333,7 +489,7 @@ export default function DataVaultModal({
                       {p.label}
                     </option>
                   ))}
-                  {!presetValues.has(timezone) && <option value="__custom__">{timezone}</option>}
+                  {!TIMEZONE_PRESET_VALUES.has(timezone) && <option value="__custom__">{timezone}</option>}
                 </select>
               </label>
             </div>
@@ -372,6 +528,14 @@ export default function DataVaultModal({
               <button
                 type="button"
                 disabled={busy !== null}
+                onClick={() => setEncryptOpen(true)}
+                className="cursor-pointer border border-teal-400/45 bg-teal-400/15 px-3 py-1.5 font-mono text-xs font-bold text-teal-200 hover:bg-teal-400/25 disabled:opacity-50"
+              >
+                CREATE ENCRYPTED BACKUP (.DB.ENC)
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
                 onClick={handleValidate}
                 className="cursor-pointer border border-cyan-400/45 bg-cyan-400/15 px-3 py-1.5 font-mono text-xs font-bold text-cyan-200 hover:bg-cyan-400/25 disabled:opacity-50"
               >
@@ -394,6 +558,21 @@ export default function DataVaultModal({
                 {busy === "csv" ? "EXPORTING…" : "EXPORT CSV"}
               </button>
             </div>
+            <label className="mt-2.5 flex flex-col gap-1 font-mono text-[10px] text-slate-400">
+              FINANCIAL YEAR FOR CSV (APR 1 – MAR 31)
+              <select
+                value={financialYear}
+                onChange={(e) => setFinancialYear(e.target.value)}
+                className="w-full cursor-pointer border border-white/15 bg-cyber-elevated px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-amber-400 sm:w-56"
+              >
+                <option value="">All periods</option>
+                {FINANCIAL_YEAR_OPTIONS.map((fy) => (
+                  <option key={fy} value={fy}>
+                    {fy}
+                  </option>
+                ))}
+              </select>
+            </label>
 
             {lastArtifact && (
               <p className="mt-2.5 break-all border border-white/10 bg-black/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
@@ -515,6 +694,59 @@ export default function DataVaultModal({
           </section>
         </div>
       </div>
+
+      {encryptOpen && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={(e) => {
+            e.stopPropagation();
+            closeEncryptedModal();
+          }}
+        >
+          <div
+            className="hud-cut w-full max-w-md border border-teal-400/40 bg-cyber-panel p-5 text-slate-200 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="font-display text-sm font-bold uppercase tracking-wider text-white">
+              CREATE ENCRYPTED BACKUP
+            </h3>
+            <p className="mt-2 font-mono text-[11px] text-slate-400">
+              Writes a password-encrypted .db.enc in the backups folder. The password is used only
+              for this backup and is never saved in config, logs or browser storage.
+            </p>
+            <input
+              ref={encryptPasswordRef}
+              type="password"
+              autoFocus
+              autoComplete="new-password"
+              disabled={busy === "encrypt"}
+              placeholder="Backup password"
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleEncryptedBackup();
+              }}
+              className="mt-3 w-full border border-white/15 bg-black/70 px-2.5 py-1.5 font-mono text-xs text-slate-200 outline-none focus:border-teal-400 disabled:opacity-50"
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={busy === "encrypt"}
+                onClick={closeEncryptedModal}
+                className="cursor-pointer border border-white/15 px-2.5 py-1 font-mono text-xs text-slate-300 hover:border-white/40 hover:text-white disabled:opacity-50"
+              >
+                CANCEL
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleEncryptedBackup()}
+                className="cursor-pointer bg-teal-400 px-3 py-1.5 font-display text-xs font-bold uppercase tracking-wider text-black hover:bg-teal-300 disabled:opacity-50"
+              >
+                {busy === "encrypt" ? "ENCRYPTING…" : "ENCRYPT & BACKUP"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -227,10 +227,28 @@ export default function PlatformBoard({
                 <div className="font-mono text-[10px] text-slate-500">
                   {privacyMode ? (
                     <span>no yield yet</span>
-                  ) : row.unbilledMins > 0 ? (
-                    <span className="text-amber-300">{mins(row.unbilledMins)} unbilled</span>
                   ) : (
-                    <span>{row.usdCentsPerHr > 0 ? `${formatMinorUnits(row.usdCentsPerHr, "USD")}/hr` : "no yield yet"}</span>
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      {row.unbilledMins > 0 ? (
+                        <span className="text-amber-300">{mins(row.unbilledMins)} unbilled</span>
+                      ) : null}
+                      {row.usdCentsPerHr > 0 ? (
+                        <span>{formatMinorUnits(row.usdCentsPerHr, "USD")}/hr</span>
+                      ) : null}
+                      {row.effectiveInrPaisePerHr > 0 ? (
+                        <span
+                          title="Effective hourly rate: net payouts in INR divided by tracked session hours"
+                          className="border border-emerald-400/40 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300"
+                        >
+                          EFF {formatMinorUnits(row.effectiveInrPaisePerHr, "INR")}/hr
+                        </span>
+                      ) : null}
+                      {row.unbilledMins <= 0 &&
+                      row.usdCentsPerHr <= 0 &&
+                      row.effectiveInrPaisePerHr <= 0 ? (
+                        <span>no yield yet</span>
+                      ) : null}
+                    </span>
                   )}
                 </div>
                 <div className="flex items-center gap-2">

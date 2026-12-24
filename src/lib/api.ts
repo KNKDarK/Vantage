@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AiPrompts,
   BackupEntry,
   BackupReport,
   ClientState,
@@ -41,11 +42,32 @@ export const api = {
   logWork: (platformId: string, mins: number, focusMode: boolean, note: string | null) =>
     invoke<Dashboard>("log_work", { platformId, mins, focusMode, note }),
 
-  recordPayout: (platformId: string, usd: string, inr: string | null) =>
-    invoke<Dashboard>("record_payout", { platformId, usd, inr }),
+  recordPayout: (
+    platformId: string,
+    usd: string,
+    inr: string | null,
+    extras: {
+      gross?: string | null;
+      fee?: string | null;
+      fxRate?: string | null;
+      netInr?: string | null;
+    } = {}
+  ) =>
+    invoke<Dashboard>("record_payout", {
+      platformId,
+      usd,
+      inr,
+      gross: extras.gross ?? null,
+      fee: extras.fee ?? null,
+      fxRate: extras.fxRate ?? null,
+      netInr: extras.netInr ?? null,
+    }),
 
   addNote: (title: string, body: string, platformId: string | null) =>
     invoke<Dashboard>("add_note", { title, body, platformId }),
+
+  syncTrayState: (running: boolean, label: string) =>
+    invoke<void>("sync_tray_state", { running, label }),
 
   updatePlatform: (platformId: string, status: string | null, nextAction: string | null, blocker: string | null = null) =>
     invoke<Dashboard>("update_platform", { platformId, status, nextAction, blocker }),
@@ -150,11 +172,22 @@ export const api = {
   restoreBackup: (backupPath: string) =>
     invoke<RestoreReport>("restore_backup", { backupPath }),
 
+  createEncryptedBackup: (password: string, destPath: string | null = null) =>
+    invoke<BackupReport>("create_encrypted_backup", { password, destPath }),
+
+  restoreEncryptedBackup: (backupPath: string, password: string) =>
+    invoke<RestoreReport>("restore_encrypted_backup", { backupPath, password }),
+
+  getAiPrompts: () => invoke<AiPrompts>("get_ai_prompts"),
+
+  updateAiPrompts: (eveningDigestPrompt: string, weeklyDebriefPrompt: string) =>
+    invoke<AiPrompts>("update_ai_prompts", { eveningDigestPrompt, weeklyDebriefPrompt }),
+
   exportJson: (destPath: string | null = null) =>
     invoke<ExportReport>("export_json", { destPath }),
 
-  exportCsv: (destDir: string | null = null) =>
-    invoke<CsvExportReport>("export_csv", { destDir }),
+  exportCsv: (destDir: string | null = null, financialYear: string | null = null) =>
+    invoke<CsvExportReport>("export_csv", { destDir, financialYear }),
 };
 
 export function errorText(err: unknown): string {

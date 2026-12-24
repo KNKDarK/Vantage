@@ -5,8 +5,11 @@
 //! with `me.py`; they are embedded here at compile time so the packaged app
 //! never depends on files next to the executable.
 
+use hmac::{Hmac, Mac};
+use pbkdf2::pbkdf2_hmac;
 use rusqlite::backup::Backup;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use sha2::Sha256;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -14,6 +17,118 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ---------------------------------------------------------------------------
+// Optional password-encrypted backups (.db.enc)
+//
+// Format (shared byte-for-byte with `me.py`; stdlib-only on the Python side):
+//   magic "VANTAGE-ENC-V1\n\0" (16 bytes) || iterations u32 BE || salt 16 bytes
+//   || nonce 16 bytes || ciphertext || HMAC-SHA256 tag 32 bytes
+// Keys: PBKDF2-HMAC-SHA256(password, salt, iterations, 64) -> 32-byte enc_key +
+// 32-byte mac_key. Keystream: HMAC-SHA256(enc_key, nonce || counter_be_u64)
+// starting at counter 1, XORed with plaintext. Tag covers header + ciphertext.
+// ---------------------------------------------------------------------------
+
+const ENC_MAGIC: &[u8; 16] = b"VANTAGE-ENC-V1\n\0";
+const ENC_PBKDF2_ITERATIONS: u32 = 210_000;
+const ENC_MAX_ITERATIONS: u32 = 10_000_000;
+const ENC_SALT_LEN: usize = 16;
+const ENC_NONCE_LEN: usize = 16;
+const ENC_TAG_LEN: usize = 32;
+const ENC_HEADER_LEN: usize = 16 + 4 + ENC_SALT_LEN + ENC_NONCE_LEN;
+
+fn derive_backup_keys(password: &str, salt: &[u8], iterations: u32) -> ([u8; 32], [u8; 32]) {
+    let mut master = [0u8; 64];
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut master);
+    let mut enc_key = [0u8; 32];
+    let mut mac_key = [0u8; 32];
+    enc_key.copy_from_slice(&master[..32]);
+    mac_key.copy_from_slice(&master[32..]);
+    master.fill(0);
+    (enc_key, mac_key)
+}
+
+fn xor_backup_keystream(enc_key: &[u8; 32], nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter: u64 = 1;
+    for chunk in data.chunks(32) {
+        let mut mac = Hmac::<Sha256>::new_from_slice(enc_key).expect("HMAC accepts any key size");
+        mac.update(nonce);
+        mac.update(&counter.to_be_bytes());
+        let block = mac.finalize().into_bytes();
+        out.extend(chunk.iter().zip(block.iter()).map(|(byte, key)| byte ^ key));
+        counter += 1;
+    }
+    out
+}
+
+fn backup_tag(mac_key: &[u8; 32], body: &[u8]) -> [u8; ENC_TAG_LEN] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(mac_key).expect("HMAC accepts any key size");
+    mac.update(body);
+    let tag = mac.finalize().into_bytes();
+    let mut out = [0u8; ENC_TAG_LEN];
+    out.copy_from_slice(&tag);
+    out
+}
+
+/// Encrypts arbitrary bytes into the Vantage `.db.enc` format.
+pub fn encrypt_backup_bytes(password: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    if password.is_empty() {
+        return Err("Backup password cannot be empty.".into());
+    }
+    let mut salt = [0u8; ENC_SALT_LEN];
+    let mut nonce = [0u8; ENC_NONCE_LEN];
+    getrandom::getrandom(&mut salt).map_err(|e| format!("Could not generate backup salt: {e}"))?;
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("Could not generate backup nonce: {e}"))?;
+    let (enc_key, mac_key) = derive_backup_keys(password, &salt, ENC_PBKDF2_ITERATIONS);
+    let mut out = Vec::with_capacity(ENC_HEADER_LEN + plaintext.len() + ENC_TAG_LEN);
+    out.extend_from_slice(ENC_MAGIC);
+    out.extend_from_slice(&ENC_PBKDF2_ITERATIONS.to_be_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&xor_backup_keystream(&enc_key, &nonce, plaintext));
+    let tag = backup_tag(&mac_key, &out);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+/// Decrypts and authenticates a Vantage `.db.enc` payload.
+pub fn decrypt_backup_bytes(password: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if password.is_empty() {
+        return Err("Backup password cannot be empty.".into());
+    }
+    const INVALID: &str = "Incorrect password or corrupted encrypted backup.";
+    if payload.len() < ENC_HEADER_LEN + ENC_TAG_LEN {
+        return Err("Encrypted backup is truncated or not a Vantage encrypted backup.".into());
+    }
+    if &payload[..ENC_MAGIC.len()] != ENC_MAGIC {
+        return Err("Not a Vantage encrypted backup (.db.enc).".into());
+    }
+    let iterations = u32::from_be_bytes([
+        payload[16],
+        payload[17],
+        payload[18],
+        payload[19],
+    ]);
+    if iterations == 0 || iterations > ENC_MAX_ITERATIONS {
+        return Err(INVALID.into());
+    }
+    let salt = &payload[20..20 + ENC_SALT_LEN];
+    let nonce = &payload[20 + ENC_SALT_LEN..ENC_HEADER_LEN];
+    let body = &payload[..payload.len() - ENC_TAG_LEN];
+    let tag = &payload[payload.len() - ENC_TAG_LEN..];
+    let (enc_key, mac_key) = derive_backup_keys(password, salt, iterations);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&mac_key).expect("HMAC accepts any key size");
+    mac.update(body);
+    if mac.verify_slice(tag).is_err() {
+        return Err(INVALID.into());
+    }
+    Ok(xor_backup_keystream(
+        &enc_key,
+        nonce,
+        &body[ENC_HEADER_LEN..],
+    ))
+}
 
 pub const APP_DIR_NAME: &str = "Vantage";
 pub const DB_FILE: &str = "vantage.db";
@@ -75,6 +190,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "0009_money_minor_units",
         sql: include_str!("../../migrations/0009_money_minor_units.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "0010_fx_fee_snapshots_effhrate",
+        sql: include_str!("../../migrations/0010_fx_fee_snapshots_effhrate.sql"),
     },
 ];
 
@@ -1525,18 +1645,22 @@ pub fn backups_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("backups")
 }
 
-fn timestamped_backup_file(dir: &Path, prefix: &str) -> PathBuf {
+fn timestamped_backup_file_with_ext(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    let mut candidate = dir.join(format!("{prefix}-{stamp}.db"));
+    let mut candidate = dir.join(format!("{prefix}-{stamp}.{ext}"));
     let mut suffix = 1;
     while candidate.exists() {
-        candidate = dir.join(format!("{prefix}-{stamp}-{suffix}.db"));
+        candidate = dir.join(format!("{prefix}-{stamp}-{suffix}.{ext}"));
         suffix += 1;
     }
     candidate
+}
+
+fn timestamped_backup_file(dir: &Path, prefix: &str) -> PathBuf {
+    timestamped_backup_file_with_ext(dir, prefix, "db")
 }
 
 /// Creates a WAL-safe online backup of `db_path`, validates the resulting file,
@@ -1621,6 +1745,10 @@ fn create_backup_to(db_path: &Path, target: &Path) -> Result<BackupReport, Strin
     match result {
         Ok(validation) => {
             let size_bytes = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+            // Retention: keep only the most recent BACKUP_RETENTION backups.
+            if let Some(parent) = target.parent() {
+                let _ = prune_backups(parent, BACKUP_RETENTION);
+            }
             Ok(BackupReport {
                 path: target.display().to_string(),
                 size_bytes,
@@ -1631,6 +1759,89 @@ fn create_backup_to(db_path: &Path, target: &Path) -> Result<BackupReport, Strin
         Err(error) => {
             let _ = fs::remove_file(&staging);
             let _ = remove_wal_sidecars(&staging);
+            Err(error)
+        }
+    }
+}
+
+/// Creates a WAL-safe online backup of `db_path`, validates the resulting
+/// plaintext database, then encrypts it into `<data_dir>/backups/` with a
+/// `.db.enc` extension. The password is only used for key derivation and is
+/// never written to config, logs or files.
+pub fn create_encrypted_backup(
+    db_path: &Path,
+    dest: Option<&Path>,
+    password: &str,
+) -> Result<BackupReport, String> {
+    if password.is_empty() {
+        return Err("Backup password cannot be empty.".into());
+    }
+    if !db_path.is_file() {
+        return Err(format!(
+            "Database file does not exist: {}",
+            db_path.display()
+        ));
+    }
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let _lock = acquire_lock(data_dir)?;
+    let target = match dest {
+        Some(path) => confine_file_destination(data_dir, "backups", path, &["enc"])?,
+        None => {
+            let dir = ensure_allowed_dir(data_dir, "backups")?;
+            timestamped_backup_file_with_ext(&dir, "vantage-backup", "db.enc")
+        }
+    };
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let staging = unique_temp_sibling(&target, "backup");
+    let encrypt_stage = unique_temp_sibling(&target, "encrypt");
+    let result = (|| -> Result<ValidationReport, String> {
+        let src_conn = open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+        let src_counts = table_counts(&src_conn)?;
+        copy_database(&src_conn, &staging)?;
+        drop(src_conn);
+
+        let validation = validate_database(&staging)
+            .map_err(|err| format!("Backup validation failed: {err}"))?;
+        if !validation.valid {
+            return Err(format!("Backup validation failed: {}", validation.message));
+        }
+        let dst_conn = Connection::open_with_flags(&staging, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("verify backup counts: {e}"))?;
+        let dst_counts = table_counts(&dst_conn)?;
+        drop(dst_conn);
+        if dst_counts != src_counts {
+            return Err("Backup verification failed: row counts do not match source".into());
+        }
+        let plaintext = fs::read(&staging).map_err(|e| format!("read staged backup: {e}"))?;
+        let encrypted = encrypt_backup_bytes(password, &plaintext)?;
+        fs::write(&encrypt_stage, &encrypted)
+            .map_err(|e| format!("write encrypted backup: {e}"))?;
+        sync_file(&encrypt_stage)?;
+        replace_file(&encrypt_stage, &target).map_err(|e| {
+            format!("move encrypted backup into place {}: {e}", target.display())
+        })?;
+        Ok(validation)
+    })();
+    let _ = fs::remove_file(&staging);
+    let _ = remove_wal_sidecars(&staging);
+
+    match result {
+        Ok(validation) => {
+            let size_bytes = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+            if let Some(parent) = target.parent() {
+                let _ = prune_backups(parent, BACKUP_RETENTION);
+            }
+            Ok(BackupReport {
+                path: target.display().to_string(),
+                size_bytes,
+                schema_version: validation.schema_version,
+                table_counts: validation.table_counts,
+            })
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&encrypt_stage);
             Err(error)
         }
     }
@@ -1669,6 +1880,57 @@ pub fn list_backups(data_dir: &Path) -> Vec<BackupEntry> {
     }
     out.sort_by_key(|entry| std::cmp::Reverse(entry.modified_epoch_secs));
     out
+}
+
+/// Maximum number of non-safety backups retained by `prune_backups`.
+pub const BACKUP_RETENTION: usize = 10;
+
+/// Prunes old backup files directly inside `dir` (the backups folder), keeping
+/// the most recent `keep` regular backups. Safety backups (names starting with
+/// "pre-") are never deleted.
+pub fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<PathBuf>, String> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let keep = keep.max(1);
+    let mut regular: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let Ok(entry) = entry else { continue; };
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue; };
+        if !meta.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name_lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_encrypted = name_lower.ends_with(".db.enc");
+        if !is_encrypted && ext != "db" && ext != "sqlite" {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("pre-") {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        regular.push((path, modified));
+    }
+    regular.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut pruned = Vec::new();
+    for (path, _) in regular.into_iter().skip(keep) {
+        if fs::remove_file(&path).is_ok() {
+            let _ = remove_wal_sidecars(&path);
+            pruned.push(path);
+        }
+    }
+    Ok(pruned)
 }
 
 fn validate_restore_source(db_path: &Path, backup_path: &Path) -> Result<(), String> {
@@ -1711,7 +1973,17 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
     if !check.valid {
         return Err(format!("Cannot restore invalid backup: {}", check.message));
     }
+    restore_from_validated_file(db_path, backup_path, backup_path.display().to_string())
+}
 
+/// Restores `db_path` from an already validated plaintext SQLite file while
+/// the caller holds `vantage.lock`.
+fn restore_from_validated_file(
+    db_path: &Path,
+    source_path: &Path,
+    restored_from: String,
+) -> Result<RestoreReport, String> {
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     let safety_backup = if db_path.is_file() {
         let dir = backups_dir(data_dir);
         fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -1731,8 +2003,8 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
     remove_wal_sidecars(&staging)?;
 
     let stage_result = (|| -> Result<ValidationReport, String> {
-        let src_conn = Connection::open_with_flags(backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("open backup {}: {e}", backup_path.display()))?;
+        let src_conn = Connection::open_with_flags(source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open backup {}: {e}", source_path.display()))?;
         copy_database(&src_conn, &staging)?;
         drop(src_conn);
 
@@ -1775,11 +2047,47 @@ pub fn restore_backup(db_path: &Path, backup_path: &Path) -> Result<RestoreRepor
     drop(live_conn);
 
     Ok(RestoreReport {
-        restored_from: backup_path.display().to_string(),
+        restored_from,
         safety_backup,
         schema_version: verified.schema_version,
         table_counts: verified.table_counts,
     })
+}
+
+/// Decrypts `backup_path` to a temporary file, validates it with
+/// `PRAGMA integrity_check`, writes a `pre-restore` safety backup, then swaps
+/// it into place. A wrong password fails before anything is touched.
+pub fn restore_encrypted_backup(
+    db_path: &Path,
+    backup_path: &Path,
+    password: &str,
+) -> Result<RestoreReport, String> {
+    if password.is_empty() {
+        return Err("Backup password cannot be empty.".into());
+    }
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let _lock = acquire_lock(data_dir)?;
+    validate_restore_source(db_path, backup_path)?;
+    let encrypted = fs::read(backup_path)
+        .map_err(|e| format!("Could not read backup {}: {e}", backup_path.display()))?;
+    let plaintext = decrypt_backup_bytes(password, &encrypted)?;
+
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let decrypted = unique_temp_sibling(db_path, "decrypt-restore");
+    let result = (|| -> Result<RestoreReport, String> {
+        fs::write(&decrypted, &plaintext).map_err(|e| format!("write decrypted backup: {e}"))?;
+        let check = validate_database(&decrypted)
+            .map_err(|err| format!("Cannot restore decrypted backup: {err}"))?;
+        if !check.valid {
+            return Err(format!("Cannot restore invalid backup: {}", check.message));
+        }
+        restore_from_validated_file(db_path, &decrypted, backup_path.display().to_string())
+    })();
+    let _ = fs::remove_file(&decrypted);
+    let _ = remove_wal_sidecars(&decrypted);
+    result
 }
 
 #[derive(Debug)]
@@ -2485,6 +2793,122 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_backup_round_trip_wrong_password_and_prune() {
+        // (a) encrypt -> decrypt round-trip matches original bytes exactly.
+        let plain: Vec<u8> = b"SQLite format 3\0".repeat(40).into_iter().chain((0..=255u8).cycle().take(517)).collect();
+        let encrypted = encrypt_backup_bytes("correct horse battery", &plain).expect("encrypt");
+        assert_ne!(encrypted, plain);
+        assert!(encrypted.starts_with(ENC_MAGIC));
+        assert_eq!(
+            decrypt_backup_bytes("correct horse battery", &encrypted).expect("decrypt"),
+            plain
+        );
+        // Wrong password and tampering fail authentication.
+        assert!(decrypt_backup_bytes("wrong password", &encrypted).is_err());
+        let mut tampered = encrypted.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_backup_bytes("correct horse battery", &tampered).is_err());
+        assert!(encrypt_backup_bytes("", &plain).is_err());
+
+        // (b) encrypted backup/restore flow: wrong password must fail cleanly
+        // without touching vantage.db or creating a safety backup.
+        let dir = unique_temp_dir("enc-backup");
+        let db_path = dir.join(DB_FILE);
+        initialize(&db_path).expect("init");
+        {
+            let conn = open(&db_path).expect("open");
+            conn.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at)
+                 VALUES ('manual', 'test', 'Snapshot 1', 'original', datetime('now'))",
+                [],
+            )
+            .unwrap();
+        }
+        let report = create_encrypted_backup(&db_path, None, "vault-pass-1").expect("encrypt backup");
+        let enc_path = PathBuf::from(&report.path);
+        assert!(enc_path.is_file());
+        assert_eq!(report.path, enc_path.display().to_string());
+        assert!(report.path.ends_with(".db.enc"));
+        let raw = fs::read(&enc_path).unwrap();
+        assert!(raw.starts_with(ENC_MAGIC));
+        assert!(!raw.starts_with(b"SQLite format 3"));
+
+        {
+            let conn = open(&db_path).expect("open");
+            conn.execute(
+                "INSERT INTO notes (note_type, source, title, body_md, created_at)
+                 VALUES ('manual', 'test', 'Post-snapshot', 'later', datetime('now'))",
+                [],
+            )
+            .unwrap();
+        }
+        let live_before = fs::read(&db_path).expect("read live");
+        let backups_before = fs::read_dir(dir.join("backups")).unwrap().count();
+        let err = restore_encrypted_backup(&db_path, &enc_path, "wrong-pass")
+            .expect_err("wrong password must fail");
+        assert!(
+            err.to_lowercase().contains("password") || err.to_lowercase().contains("corrupt"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&db_path).unwrap(), live_before, "live DB untouched");
+        assert_eq!(
+            fs::read_dir(dir.join("backups")).unwrap().count(),
+            backups_before,
+            "wrong password must not create a safety backup"
+        );
+
+        let restored =
+            restore_encrypted_backup(&db_path, &enc_path, "vault-pass-1").expect("restore");
+        let safety = PathBuf::from(restored.safety_backup.expect("pre-restore safety backup"));
+        assert!(safety.is_file());
+        {
+            let conn = open(&db_path).expect("open restored");
+            let titles: Vec<String> = conn
+                .prepare("SELECT title FROM notes")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(titles, vec!["Snapshot 1"]);
+        }
+        {
+            let conn = open(&safety).expect("open safety backup");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 2, "safety backup keeps both pre-restore notes");
+        }
+
+        // Prune must treat .db.enc as backups and never delete pre-* safety files.
+        let prune_dir = dir.join("prune-test");
+        fs::create_dir_all(&prune_dir).unwrap();
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        let safety_enc = prune_dir.join("pre-restore-old.db.enc");
+        fs::write(&safety_enc, b"keep").unwrap();
+        set_mtime(&safety_enc, 1);
+        for i in 0..3u64 {
+            let path = prune_dir.join(format!("vantage-backup-{}.db.enc", 1000 + i));
+            fs::write(&path, b"x").unwrap();
+            set_mtime(&path, 1000 + i);
+        }
+        let old_db = prune_dir.join("vantage-backup-999.db");
+        fs::write(&old_db, b"x").unwrap();
+        set_mtime(&old_db, 999);
+        let pruned = prune_backups(&prune_dir, 2).expect("prune");
+        assert_eq!(pruned.len(), 2, "4 regular backups with keep=2 prunes 2");
+        assert!(safety_enc.is_file(), "pre-restore .db.enc safety backup is kept");
+        assert!(prune_dir.join("vantage-backup-1002.db.enc").is_file());
+        assert!(prune_dir.join("vantage-backup-1001.db.enc").is_file());
+        assert!(!prune_dir.join("vantage-backup-1000.db.enc").exists());
+        assert!(!old_db.exists());
+    }
+
+    #[test]
     fn restore_backup_preserves_safety_backup_and_rejects_corrupt_files() {
         let dir = unique_temp_dir("restore-safe");
         let db_path = dir.join(DB_FILE);
@@ -2654,7 +3078,7 @@ mod tests {
             migrate(&conn).expect("migrate to minor units"),
             latest_version()
         );
-        assert_eq!(schema_version(&conn).unwrap(), 9);
+        assert_eq!(schema_version(&conn).unwrap(), 10);
 
         let amounts: Vec<Option<i64>> = conn
             .prepare("SELECT amount_usd_cents FROM payouts ORDER BY id")

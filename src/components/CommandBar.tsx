@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import type { Dashboard } from "../lib/types";
 import { api, errorText } from "../lib/api";
 import { mins, mmss, titleCase } from "../lib/format";
@@ -155,6 +156,50 @@ export default function CommandBar({
     setRunning(true);
     audio.ignite();
   }, [running, total, resetTimer]);
+
+  // Keep the tray tooltip in sync with the focus timer state.
+  useEffect(() => {
+    const label = running ? `Focus · ${titleCase(platformId || "general")} · ${preset}m` : "";
+    void api.syncTrayState(running, label).catch(() => {});
+  }, [running, platformId, preset]);
+
+  // Tray menu actions arrive as events. Keep the current handler in a ref so
+  // the listener stays registered once and never misses an action.
+  const trayHandler = useRef<(action: string) => void>(() => {});
+  useEffect(() => {
+    trayHandler.current = (action) => {
+      if (action === "start") {
+        if (!running) start();
+      } else if (action === "pause") {
+        // `start` is the toggle: it pauses while the timer is running.
+        if (running) start();
+      } else if (action === "stop") {
+        if (!running && spentRef.current <= 0) return;
+        const extra =
+          running && startedAt.current != null
+            ? (Date.now() - startedAt.current) / 1000
+            : 0;
+        void finish(false, spentRef.current + extra);
+      }
+    };
+  });
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    void listen<string>("tray-timer", (event) => trayHandler.current(event.payload))
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // Outside the desktop shell, tray events are unavailable.
+      });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // A "Start Block" click loads that day's minutes and suggested platform here.
   const handledBlock = useRef<number | null>(null);

@@ -187,14 +187,48 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
   const platformIds = dashboard.platforms.map((p) => p.platformId);
   const [platformId, setPlatformId] = useState(platformIds[0] ?? "");
   const [amount, setAmount] = useState("");
+  const [gross, setGross] = useState("");
+  const [fee, setFee] = useState("");
+  const [fxRate, setFxRate] = useState("");
   const [settled, setSettled] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const parsedUsd = parseMinorUnits(amount);
+  const parsedGross = gross === "" ? parsedUsd : parseMinorUnits(gross);
+  const parsedFee = fee === "" ? 0 : parseMinorUnits(fee);
+  const rateValid = /^[0-9]+(?:\.[0-9]+)?$/.test(fxRate.trim()) && Number(fxRate) > 0;
+  const previewNetPaise =
+    parsedGross !== null &&
+    parsedFee !== null &&
+    parsedGross > parsedFee &&
+    fxRate.trim() !== "" &&
+    rateValid
+      ? Math.round((parsedGross - parsedFee) * Number(fxRate))
+      : null;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     const usdCents = parseMinorUnits(amount);
     if (!platformId || usdCents === null || usdCents <= 0) {
       notify("Enter a platform and a USD amount above zero.", "err");
+      return;
+    }
+    const grossCents = gross === "" ? null : parseMinorUnits(gross);
+    if (gross !== "" && (grossCents === null || grossCents <= 0)) {
+      notify("Gross amount must be a valid USD amount above zero.", "err");
+      return;
+    }
+    const feeCents = fee === "" ? null : parseMinorUnits(fee);
+    if (fee !== "" && feeCents === null) {
+      notify("Fee must be a valid USD amount.", "err");
+      return;
+    }
+    if (feeCents !== null && feeCents > (grossCents ?? usdCents)) {
+      notify("Fee cannot be greater than the payout amount.", "err");
+      return;
+    }
+    if (fxRate.trim() !== "" && !rateValid) {
+      notify("Enter a plain positive FX rate (for example 83.25).", "err");
       return;
     }
     const inrPaise = settled === "" ? null : parseMinorUnits(settled);
@@ -204,7 +238,11 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
     }
     setBusy(true);
     try {
-      const d = await api.recordPayout(platformId, amount, settled === "" ? null : settled);
+      const d = await api.recordPayout(platformId, amount, settled === "" ? null : settled, {
+        gross: gross === "" ? null : gross,
+        fee: fee === "" ? null : fee,
+        fxRate: fxRate.trim() === "" ? null : fxRate.trim(),
+      });
       onSaved(d);
       onEarn(usdCentsToXp(usdCents), window.innerWidth / 2, 140, "#00FF9D");
       notify(`Recorded ${formatMinorUnits(usdCents, "USD")} from ${platformId}.`, "ok");
@@ -237,18 +275,59 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
             />
           </div>
           <div>
-            <Label>Settled (INR)</Label>
+            <Label>Gross (USD)</Label>
             <input
               type="number"
               step="0.01"
               min={0}
-              value={settled}
-              onChange={(e) => setSettled(e.target.value)}
+              value={gross}
+              onChange={(e) => setGross(e.target.value)}
+              placeholder="optional"
+              className="field num font-mono"
+            />
+          </div>
+          <div>
+            <Label>Fee (USD)</Label>
+            <input
+              type="number"
+              step="0.01"
+              min={0}
+              value={fee}
+              onChange={(e) => setFee(e.target.value)}
+              placeholder="optional"
+              className="field num font-mono"
+            />
+          </div>
+          <div>
+            <Label>FX Rate (INR per USD)</Label>
+            <input
+              type="number"
+              step="0.0001"
+              min={0}
+              value={fxRate}
+              onChange={(e) => setFxRate(e.target.value)}
               placeholder="optional"
               className="field num font-mono"
             />
           </div>
         </div>
+        <div>
+          <Label>Settled (INR)</Label>
+          <input
+            type="number"
+            step="0.01"
+            min={0}
+            value={settled}
+            onChange={(e) => setSettled(e.target.value)}
+            placeholder="optional, auto-calculated from gross, fee and FX rate"
+            className="field num font-mono"
+          />
+        </div>
+        {previewNetPaise !== null ? (
+          <p className="border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200">
+            Net INR preview: {formatMinorUnits(previewNetPaise, "INR")}
+          </p>
+        ) : null}
         <p className="text-[10.5px] leading-relaxed text-slate-500">
           A payout resets unbilled minutes for that platform, since unbilled work counts only after the last payment date.
         </p>

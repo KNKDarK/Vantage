@@ -9,5 +9,7 @@
   ],
   "git_repos": [],
   "gpu_name": "",
-  "allow_remote_ai": false
+  "allow_remote_ai": false,
+  "evening_digest_prompt": "",
+  "weekly_debrief_prompt": ""
 }

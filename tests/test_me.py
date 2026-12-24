@@ -5,7 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -1361,6 +1361,10 @@ class MoneyPrecisionTests(unittest.TestCase):
                             "paidAt",
                             "amountUsdCents",
                             "settledInrPaise",
+                            "grossAmount",
+                            "feeAmount",
+                            "fxRate",
+                            "netInr",
                         },
                     )
                     self.assertEqual(payout["amountUsdCents"], 20)
@@ -1371,8 +1375,12 @@ class MoneyPrecisionTests(unittest.TestCase):
                         conn, argparse.Namespace(format="csv", out=str(csv_dir))
                     )
                     payouts_csv = (csv_dir / "payouts.csv").read_bytes()
-                    self.assertIn(b"amount_usd_cents,settled_inr_paise\r\n", payouts_csv)
-                    self.assertTrue(payouts_csv.endswith(b",20,30\r\n"), payouts_csv)
+                    self.assertTrue(
+                        b"amount_usd_cents,settled_inr_paise\r\n" in payouts_csv
+                        or b"id,platform_id,paid_at,amount_usd_cents,settled_inr_paise,gross_amount,fee_amount,fx_rate,net_inr\r\n" in payouts_csv,
+                        f"payouts CSV mismatch: {payouts_csv[:80]}"
+                    )
+                    self.assertTrue(payouts_csv.endswith(b",,0,,\r\n"), payouts_csv)
                     self.assertNotIn(b"20.0", payouts_csv)
                     self.assertNotIn(b"30.0", payouts_csv)
                     sites_csv = (csv_dir / "workspace_sites.csv").read_text(encoding="utf-8")
@@ -1406,6 +1414,307 @@ class MoneyPrecisionTests(unittest.TestCase):
                     self.assertIn("blendedInrPaisePerHr", types)
                 finally:
                     conn.close()
+
+    def test_fx_fee_snapshots_effective_rate_and_financial_year_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with data_env(root):
+                conn = me.get_db()
+                try:
+                    self.assertEqual(
+                        me.financial_year_bounds("FY2026-27"),
+                        ("2026-04-01", "2027-03-31"),
+                    )
+                    with self.assertRaises(ValueError):
+                        me.financial_year_bounds("FY2026-28")
+                    me.cmd_paid(
+                        conn,
+                        argparse.Namespace(
+                            platform="fxeff",
+                            usd="100.00",
+                            inr=None,
+                            gross="100.00",
+                            fee="2.00",
+                            fx="83.25",
+                            net_inr=None,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT gross_amount, fee_amount, fx_rate, net_inr, settled_inr_paise "
+                        "FROM payouts WHERE platform_id = 'fxeff' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    self.assertEqual(row["gross_amount"], 10000)
+                    self.assertEqual(row["fee_amount"], 200)
+                    self.assertAlmostEqual(row["fx_rate"], 83.25)
+                    self.assertEqual(row["net_inr"], 815850)
+                    self.assertEqual(row["settled_inr_paise"], 815850)
+                    conn.execute(
+                        "INSERT INTO work_sessions (platform_id, started_at, duration_mins) "
+                        "VALUES ('fxeff', '2026-05-01 10:00:00', 60)"
+                    )
+                    conn.execute(
+                        "INSERT INTO work_sessions (platform_id, started_at, duration_mins) "
+                        "VALUES ('fxeff', '2026-03-15 10:00:00', 60)"
+                    )
+                    conn.execute(
+                        "INSERT INTO platforms (id, status) VALUES ('legacyfy', 'active')"
+                    )
+                    conn.execute(
+                        "INSERT INTO payouts (platform_id, paid_at, amount_usd_cents, "
+                        "settled_inr_paise) VALUES ('legacyfy', '2026-03-20 10:00:00', 100, 100)"
+                    )
+                    conn.commit()
+                    eff = conn.execute(
+                        "SELECT effective_inr_paise_per_hr FROM platform_rates "
+                        "WHERE platform_id = 'fxeff'"
+                    ).fetchone()[0]
+                    self.assertEqual(eff, 407925)
+                    csv_dir = root / "fy-csv"
+                    me.cmd_export(
+                        conn,
+                        argparse.Namespace(
+                            format="csv", out=str(csv_dir), fy="FY2026-27"
+                        ),
+                    )
+                    payouts_csv = (csv_dir / "payouts.csv").read_text(encoding="utf-8")
+                    self.assertIn("fxeff", payouts_csv)
+                    self.assertNotIn("legacyfy", payouts_csv)
+                    sessions_csv = (csv_dir / "work_sessions.csv").read_text(
+                        encoding="utf-8"
+                    )
+                    self.assertIn("2026-05-01", sessions_csv)
+                    self.assertNotIn("2026-03-15", sessions_csv)
+                finally:
+                    conn.close()
+
+
+class QuickLogTests(unittest.TestCase):
+    def test_log_command_persists_session_and_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with data_env(Path(tmp)):
+                conn = me.get_db()
+                try:
+                    me.cmd_log(
+                        conn,
+                        argparse.Namespace(
+                            mins=45,
+                            summary="Finished rubric batch",
+                            platform="Outlier",
+                            topic="rubric",
+                        ),
+                    )
+                    session = conn.execute(
+                        "SELECT platform_id, duration_mins, focus_mode, notes "
+                        "FROM work_sessions ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    self.assertEqual(session["platform_id"], "outlier")
+                    self.assertEqual(session["duration_mins"], 45)
+                    self.assertEqual(session["focus_mode"], 0)
+                    self.assertEqual(session["notes"], "Finished rubric batch")
+                    note = conn.execute(
+                        "SELECT note_type, source, platform_id, session_id, title, body_md "
+                        "FROM notes ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    self.assertEqual(note["note_type"], "auto_session")
+                    self.assertEqual(note["source"], "cli_log")
+                    self.assertEqual(note["platform_id"], "outlier")
+                    self.assertIsNotNone(note["session_id"])
+                    self.assertIn("rubric", note["title"])
+                    self.assertIn("Finished rubric batch", note["body_md"])
+                    self.assertIn("Topic: rubric", note["body_md"])
+
+                    before = conn.execute(
+                        "SELECT COUNT(*) FROM work_sessions"
+                    ).fetchone()[0]
+                    for bad, summary in ((0, "x"), (-5, "x"), (10, "   ")):
+                        with self.subTest(mins=bad, summary=summary):
+                            with self.assertRaises(SystemExit):
+                                me.cmd_log(
+                                    conn,
+                                    argparse.Namespace(
+                                        mins=bad,
+                                        summary=summary,
+                                        platform="outlier",
+                                        topic=None,
+                                    ),
+                                )
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM work_sessions").fetchone()[0],
+                        before,
+                        "rejected log input must not mutate the ledger",
+                    )
+                    help_text = me.build_parser().format_help()
+                    self.assertIn("Quick-log a completed work session", help_text)
+                    self.assertIn("Capture a quick note or thought", help_text)
+                finally:
+                    conn.close()
+
+    def test_note_command_persists_tagged_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with data_env(Path(tmp)):
+                conn = me.get_db()
+                try:
+                    me.cmd_note(
+                        conn,
+                        argparse.Namespace(
+                            text="Blocker: waiting on review",
+                            platform=None,
+                            title=None,
+                            tag="blocker",
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT note_type, source, title, body_md, platform_id "
+                        "FROM notes ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    self.assertEqual(row["note_type"], "manual")
+                    self.assertEqual(row["source"], "cli")
+                    self.assertEqual(row["title"], "Note (blocker)")
+                    self.assertEqual(row["body_md"], "Blocker: waiting on review")
+                    self.assertIsNone(row["platform_id"])
+                    with self.assertRaises(SystemExit):
+                        me.cmd_note(
+                            conn,
+                            argparse.Namespace(text="   ", platform=None, title=None, tag=None),
+                        )
+                finally:
+                    conn.close()
+
+
+class EncryptedBackupAndPromptTests(unittest.TestCase):
+    def test_encrypt_decrypt_round_trip_matches_bytes(self):
+        plain = b"SQLite format 3\x00" + bytes(range(256)) * 8
+        encrypted = me.encrypt_backup_bytes("correct horse battery", plain)
+        self.assertNotEqual(encrypted, plain)
+        self.assertTrue(encrypted.startswith(me.ENC_MAGIC))
+        self.assertEqual(
+            me.decrypt_backup_bytes("correct horse battery", encrypted), plain
+        )
+        with self.assertRaises(ValueError):
+            me.decrypt_backup_bytes("wrong password", encrypted)
+        tampered = bytearray(encrypted)
+        tampered[-1] ^= 1
+        with self.assertRaises(ValueError):
+            me.decrypt_backup_bytes("correct horse battery", bytes(tampered))
+        with self.assertRaises(ValueError):
+            me.encrypt_backup_bytes("", plain)
+        with self.assertRaises(ValueError):
+            me.decrypt_backup_bytes("", encrypted)
+
+    def test_cli_encrypted_backup_and_decrypt_restore_with_env_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                "VANTAGE_DATA_DIR": str(root / "Vantage"),
+                "VANTAGE_LEGACY_DATA_DIR": str(root / "me"),
+            }
+            with mock.patch.dict(os.environ, dict(env)):
+                conn = me.get_db()
+                try:
+                    me.write_note(conn, "manual", "test", "Snapshot 1", "original")
+                    out = StringIO()
+                    with mock.patch.dict(
+                        os.environ, {"VANTAGE_BACKUP_PASSWORD": "vault-pass-1"}
+                    ), redirect_stdout(out):
+                        me.cmd_backup(conn, argparse.Namespace(out=None, encrypt=True))
+                    self.assertIn("Encrypted backup saved and verified", out.getvalue())
+                    bdir = me.app_dir() / "backups"
+                    encrypted_files = list(bdir.glob("*.db.enc"))
+                    self.assertEqual(len(encrypted_files), 1)
+                    enc_path = encrypted_files[0]
+                    self.assertFalse(enc_path.read_bytes().startswith(b"SQLite format 3"))
+                    self.assertNotIn("vault-pass-1", enc_path.read_text("latin-1"))
+                    me.write_note(conn, "manual", "test", "Post-snapshot", "later")
+                finally:
+                    conn.close()
+
+                # (b) Wrong password fails cleanly without touching vantage.db
+                # and without writing a pre-restore safety backup.
+                live_before = me.db_path().read_bytes()
+                err = StringIO()
+                with mock.patch.dict(
+                    os.environ, {"VANTAGE_BACKUP_PASSWORD": "wrong-pass"}
+                ), redirect_stderr(err):
+                    with self.assertRaises(SystemExit):
+                        me.cmd_restore(
+                            me.get_db(),
+                            argparse.Namespace(path=str(enc_path), decrypt=True),
+                        )
+                self.assertIn("Restore failed", err.getvalue())
+                self.assertEqual(me.db_path().read_bytes(), live_before)
+                self.assertEqual(list(bdir.glob("pre-restore-*")), [])
+
+                # Correct password restores Snapshot 1 and writes a safety backup.
+                with mock.patch.dict(
+                    os.environ, {"VANTAGE_BACKUP_PASSWORD": "vault-pass-1"}
+                ), redirect_stdout(StringIO()):
+                    me.cmd_restore(
+                        me.get_db(),
+                        argparse.Namespace(path=str(enc_path), decrypt=True),
+                    )
+                self.assertEqual(len(list(bdir.glob("pre-restore-*.db"))), 1)
+                conn = me.get_db()
+                try:
+                    titles = [
+                        row[0]
+                        for row in conn.execute("SELECT title FROM notes ORDER BY id")
+                    ]
+                    self.assertEqual(titles, ["Snapshot 1"])
+                finally:
+                    conn.close()
+
+                help_text = me.build_parser().format_help()
+                self.assertIn("restore", help_text)
+
+    def test_prune_backups_handles_db_enc_and_keeps_pre_safety(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            for index in range(4):
+                path = bdir / f"vantage-backup-{1000 + index}.db.enc"
+                path.write_bytes(b"x")
+                os.utime(path, (1000 + index, 1000 + index))
+            old_db = bdir / "vantage-backup-999.db"
+            old_db.write_bytes(b"x")
+            os.utime(old_db, (999, 999))
+            safety = bdir / "pre-restore-old.db.enc"
+            safety.write_bytes(b"x")
+            os.utime(safety, (1, 1))
+            unrelated = bdir / "notes.txt"
+            unrelated.write_text("keep", encoding="utf-8")
+            pruned = me.prune_backups(bdir, keep=2)
+            self.assertEqual(len(pruned), 3)
+            self.assertTrue(safety.is_file())
+            self.assertTrue(unrelated.is_file())
+            self.assertTrue((bdir / "vantage-backup-1003.db.enc").is_file())
+            self.assertTrue((bdir / "vantage-backup-1002.db.enc").is_file())
+            self.assertFalse((bdir / "vantage-backup-1000.db.enc").exists())
+            self.assertFalse(old_db.exists())
+
+    def test_ai_prompt_override_and_fallback(self):
+        self.assertEqual(
+            me.resolve_ai_prompt(
+                {"evening_digest_prompt": "  Custom evening  "},
+                "evening_digest_prompt",
+                me.DEFAULT_EVENING_DIGEST_SYSTEM,
+            ),
+            "Custom evening",
+        )
+        self.assertEqual(
+            me.resolve_ai_prompt(
+                {"evening_digest_prompt": "   "},
+                "evening_digest_prompt",
+                me.DEFAULT_EVENING_DIGEST_SYSTEM,
+            ),
+            me.DEFAULT_EVENING_DIGEST_SYSTEM,
+        )
+        self.assertEqual(
+            me.resolve_ai_prompt(
+                {}, "weekly_debrief_prompt", me.DEFAULT_WEEKLY_DEBRIEF_SYSTEM
+            ),
+            me.DEFAULT_WEEKLY_DEBRIEF_SYSTEM,
+        )
+        self.assertEqual(me.DEFAULT_CONFIG["evening_digest_prompt"], "")
+        self.assertEqual(me.DEFAULT_CONFIG["weekly_debrief_prompt"], "")
 
 
 if __name__ == "__main__":

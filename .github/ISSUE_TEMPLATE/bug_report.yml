@@ -31,7 +31,7 @@ body:
     attributes:
       label: Vantage version
       description: Shown in the title bar or on the installer file name.
-      placeholder: "0.5.0"
+      placeholder: "0.2.3"
     validations:
       required: true
   - type: dropdown

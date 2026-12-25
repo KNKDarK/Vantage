@@ -21,7 +21,7 @@ Download the latest installer from the [releases page](https://github.com/KNKDar
 Check the checksum before you run the file:
 
 ```powershell
-Get-FileHash .\Vantage_0.5.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Vantage_0.2.3_x64-setup.exe -Algorithm SHA256
 ```
 
 **Requirements:** Windows 10 or later, with the Microsoft Edge WebView2 runtime. Windows 11 includes it. Most Windows 10 systems include it too.
@@ -45,6 +45,9 @@ Get-FileHash .\Vantage_0.5.0_x64-setup.exe -Algorithm SHA256
 ## Key Features
 
 - **Core desktop & CLI workflows**: 7-day weekly planning, focus timer, work-session logging, system tray menu with focus timer sync, global quick-capture shortcut (`Ctrl+Shift+V` / `Cmd+Shift+V`), platform board & blockers, pipeline counters, USD/INR payout tracking with FX/fee snapshots and an effective hourly rate (`EFF ₹/hr`) badge, and FTS5-searchable notes/timeline.
+- **Focus and privacy controls**: Privacy Mode (`Ctrl+Shift+P`) masks every monetary value on screen and never changes stored data or exports. Smart Week-Plan bars compare planned and actual minutes, so a drifted week is visible at a glance.
+- **Earnings planning**: client rate cards with agreed-versus-actual variance (`me.py rate`), monthly earnings goals and recurring bills with net surplus and goal streak tracking (`me.py goal` / `bills`), and a printable payout receipt generator (HTML to PDF, `VTG-<id>-<YYYYMMDD>`).
+- **Manual update check**: an opt-in button in the About section reads the latest GitHub Release. There are no automatic checks and no telemetry.
 - **Data reliability**: WAL-safe SQLite backups with retention pruning (keeps the 10 newest and protects `pre-*` safety backups), optional password-encrypted backups (`.db.enc`), integrity validation (`PRAGMA integrity_check`), safe restoration with pre-restore safety backups, structured JSON export, RFC-4180 CSV exports, and Indian Financial Year (April to March) CSV export.
 - **Custom AI prompts**: optional `evening_digest_prompt` and `weekly_debrief_prompt` in `config.json`, editable in the Data Vault modal with reset to default.
 - **Persistent state & preferences**: SQLite-backed todos, XP/level/streak rewards, weekly debriefs, currency (`USD`/`INR`), and timezone preferences (with automatic one-time migration from `localStorage`).

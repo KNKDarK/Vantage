@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ScheduleDay, WeekBucket } from "../lib/types";
 import { mins } from "../lib/format";
+import { weekPlanDrift, type DriftStatus } from "../lib/weekDrift";
 import {
   SCHEDULE_CATEGORY_IDS,
   blockPlatform,
@@ -84,11 +85,23 @@ function meta(category: string): CategoryMeta {
   );
 }
 
+const DRIFT_STYLES: Record<DriftStatus, { text: string; bar: string; border: string }> = {
+  "on-target": {
+    text: "text-emerald-300",
+    bar: "bg-emerald-400",
+    border: "border-emerald-400/30",
+  },
+  ahead: { text: "text-amber-300", bar: "bg-amber-400", border: "border-amber-400/30" },
+  behind: { text: "text-rose-300", bar: "bg-rose-400", border: "border-rose-400/30" },
+  unscheduled: { text: "text-slate-300", bar: "bg-slate-400", border: "border-white/15" },
+};
+
 type Props = {
   schedule: ScheduleDay[];
   todayIdx: number;
   week: WeekBucket[];
   weeklyTargetHours?: number | null;
+  privacyMode: boolean;
   onStartBlock: (mins: number, platformId: string | null) => void;
   onUpdateDay: (dayIdx: number, patch: ScheduleDayPatch) => Promise<void>;
 };
@@ -98,6 +111,7 @@ export default function TodayBlock({
   todayIdx,
   week,
   weeklyTargetHours,
+  privacyMode,
   onStartBlock,
   onUpdateDay,
 }: Props) {
@@ -149,6 +163,7 @@ export default function TodayBlock({
   const pct = totalTarget > 0 ? Math.min(100, Math.round((totalActual / totalTarget) * 100)) : 0;
   const totalPlanned = totalScheduleMins(schedule);
   const plannedShares = categoryShares(schedule);
+  const driftRows = weekPlanDrift(schedule, week);
   const dayPercents = daySharePercentages(schedule);
   const todayDayPct = dayPercents[today.dayIdx] ?? 0;
   const targetMins =
@@ -339,6 +354,69 @@ export default function TodayBlock({
                       })}
                     </div>
                   </div>
+                </div>
+
+                <div className="mt-2.5 space-y-2 border border-white/10 bg-[#0b1220]/85 px-2.5 py-2">
+                  <div className="flex items-center justify-between font-mono text-[10px]">
+                    <span className="font-semibold uppercase tracking-widest text-cyan-300/75">
+                      Week plan drift {"//"} logged vs planned
+                    </span>
+                    <span className="text-slate-500">Current week</span>
+                  </div>
+                  {driftRows.length === 0 ? (
+                    <p className="font-mono text-[10px] text-slate-500">
+                      No planned focus topics yet.
+                    </p>
+                  ) : (
+                    <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                      {driftRows.map((row) => {
+                        const rowMeta = meta(row.topic);
+                        const style = DRIFT_STYLES[row.status];
+                        const ariaMax = Math.max(row.plannedMins, row.actualMins, 1);
+                        return (
+                          <div
+                            key={row.topic}
+                            className={`min-w-0 border bg-black/40 px-2 py-1.5 ${style.border}`}
+                          >
+                            <div className="font-mono text-[10px] font-bold uppercase tracking-wider">
+                              <span className={rowMeta.text}>{rowMeta.label}</span>
+                            </div>
+                            {row.focusPlan.length > 0 ? (
+                              <p
+                                className={`mt-0.5 truncate font-mono text-[10px] text-slate-400 ${
+                                  privacyMode ? "privacy-mask" : ""
+                                }`}
+                                title={privacyMode ? undefined : row.focusPlan}
+                              >
+                                {row.focusPlan}
+                              </p>
+                            ) : null}
+                            <div
+                              role="progressbar"
+                              aria-valuemin={0}
+                              aria-valuemax={ariaMax}
+                              aria-valuenow={row.actualMins}
+                              aria-label={`${rowMeta.label}: ${row.actualMins} / ${row.plannedMins} min logged, ${row.deltaLabel}`}
+                              className="mt-1.5 h-2 w-full overflow-hidden border border-white/10 bg-white/[0.05]"
+                            >
+                              <div
+                                className={`h-full transition-all duration-500 ${style.bar}`}
+                                style={{ width: `${row.percent}%` }}
+                              />
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px]">
+                              <span className="num text-slate-200">
+                                {row.actualMins} / {row.plannedMins} min
+                              </span>
+                              <span className={`num shrink-0 font-bold ${style.text}`}>
+                                {row.deltaLabel}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-3 grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">

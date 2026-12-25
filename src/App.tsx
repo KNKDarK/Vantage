@@ -39,6 +39,7 @@ import { buildRigLabels, maskRigName, readPrivacyMask, writePrivacyMask } from "
 import Ambient from "./components/Ambient";
 import CommandBar from "./components/CommandBar";
 import GoalsPanel from "./components/GoalsPanel";
+import EarningsLedger from "./components/EarningsLedger";
 import TodayBlock from "./components/TodayBlock";
 import PipelineStrip from "./components/PipelineStrip";
 import PlatformBoard from "./components/PlatformBoard";
@@ -699,6 +700,13 @@ export default function App() {
           onSaved={absorb}
           notify={notify}
           privacyMode={privacyMode}
+        />
+
+        <EarningsLedger
+          payouts={data.payouts}
+          notify={notify}
+          privacyMode={privacyMode}
+          rigLabel={rigLabel}
         />
 
         <TodayBlock

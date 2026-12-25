@@ -150,6 +150,20 @@ struct RecurringBill {
     active: bool,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PayoutRow {
+    id: i64,
+    platform_id: Option<String>,
+    paid_at: String,
+    amount_usd_cents: i64,
+    settled_inr_paise: Option<i64>,
+    gross_amount: Option<i64>,
+    fee_amount: i64,
+    fx_rate: Option<f64>,
+    net_inr: Option<i64>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dashboard {
@@ -165,6 +179,7 @@ struct Dashboard {
     weekly_target_hours: Option<f64>,
     monthly_goal: MonthlyGoal,
     recurring_bills: Vec<RecurringBill>,
+    payouts: Vec<PayoutRow>,
 }
 
 #[derive(Serialize)]
@@ -1234,6 +1249,30 @@ fn bill_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+fn load_payouts(conn: &Connection) -> rusqlite::Result<Vec<PayoutRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, platform_id, paid_at, amount_usd_cents, settled_inr_paise,
+                gross_amount, fee_amount, fx_rate, net_inr
+         FROM payouts
+         ORDER BY paid_at DESC, id DESC
+         LIMIT 100",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PayoutRow {
+            id: row.get(0)?,
+            platform_id: row.get(1)?,
+            paid_at: row.get(2)?,
+            amount_usd_cents: row.get(3)?,
+            settled_inr_paise: row.get(4)?,
+            gross_amount: row.get(5)?,
+            fee_amount: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+            fx_rate: row.get(7)?,
+            net_inr: row.get(8)?,
+        })
+    })?;
+    rows.collect()
+}
+
 fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
     let today = today(conn)?;
     let schedule = load_schedule(conn)?;
@@ -1428,6 +1467,14 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
         digest
     };
 
+    let mut payouts = load_payouts(conn)?;
+    if let Some(ids) = &selected_sites {
+        payouts.retain(|payout| match payout.platform_id.as_deref() {
+            None | Some("") => true,
+            Some(pid) => ids.iter().any(|id| id == pid),
+        });
+    }
+
     Ok(Dashboard {
         today,
         pipeline,
@@ -1453,6 +1500,7 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
         weekly_target_hours,
         monthly_goal,
         recurring_bills,
+        payouts,
     })
 }
 
@@ -5971,6 +6019,53 @@ fn export_csv(
     export_csv_to_dir(&conn, &target, fy.as_deref())
 }
 
+#[tauri::command]
+fn save_receipt(html: String, filename: String) -> Result<ExportReport, String> {
+    let ready = ensure_ready()?;
+    write_receipt_file(&ready.data_dir, &html, &filename)
+}
+
+fn receipt_file_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err("Receipt file name is missing or too long.".into());
+    }
+    if name.starts_with('.')
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("Receipt file name contains unsupported characters.".into());
+    }
+    if !name.to_ascii_lowercase().ends_with(".html") {
+        return Err("Receipt file must use the .html extension.".into());
+    }
+    let stem = &name[..name.len() - 5];
+    if stem.is_empty() {
+        return Err("Receipt file name is missing.".into());
+    }
+    Ok(format!("{stem}.html"))
+}
+
+fn write_receipt_file(data_dir: &Path, html: &str, filename: &str) -> Result<ExportReport, String> {
+    if html.trim().is_empty() {
+        return Err("Receipt HTML is empty.".into());
+    }
+    if html.len() > 5_000_000 {
+        return Err("Receipt HTML is too large.".into());
+    }
+    let filename = receipt_file_name(filename)?;
+    let candidate = data_dir.join("exports").join(&filename);
+    let target = db::confine_file_destination(data_dir, "exports", &candidate, &["html"])?;
+    write_atomic(&target, html)?;
+    Ok(ExportReport {
+        format: "html".into(),
+        path: target.display().to_string(),
+        record_count: 1,
+    })
+}
+
 fn validate_external_url(raw: &str) -> Result<reqwest::Url, String> {
     let text = raw.trim();
     if text.is_empty()
@@ -6584,7 +6679,8 @@ pub fn run() {
             get_ai_prompts,
             update_ai_prompts,
             export_json,
-            export_csv
+            export_csv,
+            save_receipt
         ])
         .run(tauri::generate_context!())
         .expect("error while running Vantage");
@@ -9956,6 +10052,11 @@ finally:
         assert_eq!(net, 813500);
         assert_eq!(eff, 406750);
         let dashboard = load_dashboard(&conn).expect("dashboard");
+        assert_eq!(dashboard.payouts.len(), 2);
+        assert_eq!(dashboard.payouts[0].gross_amount, Some(10000));
+        assert_eq!(dashboard.payouts[0].fee_amount, 200);
+        assert_eq!(dashboard.payouts[1].gross_amount, None);
+        assert_eq!(dashboard.payouts[1].fee_amount, 0);
         let platform = dashboard
             .platforms
             .iter()
@@ -9989,6 +10090,34 @@ finally:
         assert!(sessions_csv.contains("2026-05-01"), "{sessions_csv}");
         assert!(!sessions_csv.contains("2026-03-15"), "{sessions_csv}");
         assert!(export_csv_to_dir(&conn, &out, Some("FY2026-28")).is_err());
+    }
+
+    #[test]
+    fn receipt_html_saves_under_exports_and_rejects_unsafe_names() {
+        let dir = db::unique_temp_dir("receipt-save");
+        let html = "<!DOCTYPE html><html><body>receipt</body></html>";
+        let report = write_receipt_file(&dir, html, "VTG-7-20260502.html").expect("save receipt");
+        assert_eq!(report.format, "html");
+        assert_eq!(report.record_count, 1);
+        let target = dir.join("exports").join("VTG-7-20260502.html");
+        assert_eq!(fs::read_to_string(&target).expect("read receipt"), html);
+        assert_eq!(fs::read_to_string(&report.path).expect("report path"), html);
+        for bad in [
+            "",
+            "../evil.html",
+            "sub/evil.html",
+            "receipt.txt",
+            ".hidden.html",
+            "bad name.html",
+            "a..b.html",
+        ] {
+            assert!(
+                write_receipt_file(&dir, html, bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(write_receipt_file(&dir, "   ", "empty.html").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

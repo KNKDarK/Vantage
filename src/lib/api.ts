@@ -227,6 +227,9 @@ export const api = {
 
   exportCsv: (destDir: string | null = null, financialYear: string | null = null) =>
     invoke<CsvExportReport>("export_csv", { destDir, financialYear }),
+
+  saveReceipt: (html: string, filename: string) =>
+    invoke<ExportReport>("save_receipt", { html, filename }),
 };
 
 export function errorText(err: unknown): string {

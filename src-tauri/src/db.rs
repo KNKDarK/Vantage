@@ -195,6 +195,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0011_platform_rate_card",
         sql: include_str!("../../migrations/0011_platform_rate_card.sql"),
     },
+    Migration {
+        version: 12,
+        name: "0012_goals_and_recurring_bills",
+        sql: include_str!("../../migrations/0012_goals_and_recurring_bills.sql"),
+    },
 ];
 
 /// Tables that identify a database as the legacy personal Vantage schema.
@@ -2423,6 +2428,74 @@ mod tests {
         );
         let conn = open(&dest).unwrap();
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM notes"), 1);
+    }
+
+    #[test]
+    fn goals_migration_adds_tables_and_preserves_payouts() {
+        let dir = unique_temp_dir("goals-migration");
+        let path = dir.join(DB_FILE);
+        {
+            let conn = open(&path).unwrap();
+            conn.execute_batch(HISTORY_DDL).unwrap();
+            for migration in MIGRATIONS.iter().take_while(|m| m.version <= 11) {
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at)
+                     VALUES (?1, ?2, datetime('now'))",
+                    params![migration.version, migration.name],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO platforms (id, status) VALUES ('p1', 'active')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payouts (platform_id, paid_at, amount_usd_cents, settled_inr_paise)
+                 VALUES ('p1', '2026-01-02 10:00:00', 1000, 83000)",
+                [],
+            )
+            .unwrap();
+            assert_eq!(schema_version(&conn).unwrap(), 11);
+            assert!(!user_tables(&conn).unwrap().contains("earnings_goals"));
+        }
+
+        let report = initialize(&path).expect("upgrade to the goals migration");
+        assert_eq!(report.schema_version, latest_version());
+        let conn = open(&path).unwrap();
+        let tables = user_tables(&conn).unwrap();
+        assert!(tables.contains("earnings_goals"));
+        assert!(tables.contains("recurring_bills"));
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM payouts"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM earnings_goals"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM recurring_bills"), 0);
+        let goal_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(earnings_goals)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for column in ["month", "target_amount", "currency", "updated_at"] {
+            assert!(
+                goal_columns.iter().any(|name| name == column),
+                "missing earnings_goals.{column}"
+            );
+        }
+        let bill_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(recurring_bills)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for column in ["id", "name", "amount", "currency", "due_day", "active"] {
+            assert!(
+                bill_columns.iter().any(|name| name == column),
+                "missing recurring_bills.{column}"
+            );
+        }
     }
 
     #[test]

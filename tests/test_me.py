@@ -123,6 +123,131 @@ class CliDataValidationTests(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(target, 15)
 
+    def test_goal_and_bills_commands_round_trip(self):
+        self.conn.execute(
+            "INSERT INTO payouts (platform_id, paid_at, amount_usd_cents, settled_inr_paise, net_inr) "
+            "VALUES (NULL, '2025-12-10 10:00:00', 100000, 8000000, NULL), "
+            "(NULL, '2026-01-15 10:00:00', 50000, 4000000, NULL)"
+        )
+        self.conn.commit()
+
+        me.cmd_goal(
+            self.conn,
+            argparse.Namespace(amount="1000", month="2025-12", currency="USD"),
+        )
+        me.cmd_goal(
+            self.conn,
+            argparse.Namespace(amount="400", month="2026-01", currency="USD"),
+        )
+        progress = me.goal_progress(self.conn, "2026-01")
+        self.assertEqual(progress["currency"], "USD")
+        self.assertEqual(progress["target"], 400.0)
+        self.assertEqual(progress["earned"], 500.0)
+        self.assertAlmostEqual(progress["percentage"], 125.0)
+        self.assertEqual(progress["remaining"], 0.0)
+        self.assertEqual(progress["goal_streak"], 2)
+
+        me.cmd_goal(
+            self.conn,
+            argparse.Namespace(amount="0", month="2026-02", currency="INR"),
+        )
+        zero = me.goal_progress(self.conn, "2026-02")
+        self.assertEqual(zero["target"], 0.0)
+        self.assertEqual(zero["percentage"], 0.0)
+        self.assertEqual(zero["remaining"], 0.0)
+        self.assertEqual(zero["goal_streak"], 0)
+        self.assertAlmostEqual(me.goal_math(0, 500)[0], 0.0)
+        self.assertAlmostEqual(me.goal_math(None, 500)[1], 0.0)
+        self.assertAlmostEqual(me.goal_math(1000, 800)[0], 80.0)
+        self.assertAlmostEqual(me.goal_math(1000, 800)[1], 200.0)
+        self.assertEqual(me._previous_month("2026-01"), "2025-12")
+        self.assertEqual(me._resolve_month(None, self.conn), me.today_str(self.conn)[:7])
+
+        out = StringIO()
+        with redirect_stdout(out):
+            me.cmd_goal(self.conn, argparse.Namespace(amount=None, month="2026-01", currency=None))
+        self.assertIn("Goal 2026-01 (USD)", out.getvalue())
+        for bad_args in (
+            argparse.Namespace(amount="10", month="2026-13", currency="USD"),
+            argparse.Namespace(amount="10", month="2026-03", currency="EUR"),
+            argparse.Namespace(amount="abc", month="2026-03", currency="USD"),
+        ):
+            with self.assertRaises(SystemExit):
+                me.cmd_goal(self.conn, bad_args)
+
+        me.cmd_bills(
+            self.conn,
+            argparse.Namespace(
+                action="add", id=None, name="Rent", amount="12000", currency="INR", due_day=5
+            ),
+        )
+        bill = self.conn.execute(
+            "SELECT id, amount, currency, due_day, active FROM recurring_bills WHERE name = 'Rent'"
+        ).fetchone()
+        self.assertEqual(bill["amount"], 12000.0)
+        self.assertEqual(bill["currency"], "INR")
+        self.assertEqual(bill["due_day"], 5)
+        self.assertEqual(bill["active"], 1)
+        self.assertEqual(me.format_goal_amount(12000, "INR"), "Rs.12000.00")
+
+        for bad_args in (
+            argparse.Namespace(
+                action="add", id=None, name=" ", amount="10", currency="INR", due_day=None
+            ),
+            argparse.Namespace(
+                action="add", id=None, name="Bad", amount="0", currency="INR", due_day=None
+            ),
+            argparse.Namespace(
+                action="add", id=None, name="Bad", amount="10", currency="EUR", due_day=None
+            ),
+            argparse.Namespace(
+                action="add", id=None, name="Bad", amount="10", currency="INR", due_day=32
+            ),
+            argparse.Namespace(
+                action="toggle", id=None, name=None, amount=None, currency=None, due_day=None
+            ),
+            argparse.Namespace(
+                action="toggle", id=999999, name=None, amount=None, currency=None, due_day=None
+            ),
+        ):
+            with self.assertRaises(SystemExit):
+                me.cmd_bills(self.conn, bad_args)
+
+        out = StringIO()
+        with redirect_stdout(out):
+            me.cmd_bills(
+                self.conn,
+                argparse.Namespace(
+                    action="list", id=None, name=None, amount=None, currency=None, due_day=None
+                ),
+            )
+        self.assertIn("Rent", out.getvalue())
+        self.assertIn("Active bills total: INR Rs.12000.00", out.getvalue())
+
+        me.cmd_bills(
+            self.conn,
+            argparse.Namespace(
+                action="toggle", id=bill["id"], name=None, amount=None, currency=None, due_day=None
+            ),
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT active FROM recurring_bills WHERE id = ?", (bill["id"],)
+            ).fetchone()[0],
+            0,
+        )
+        me.cmd_bills(
+            self.conn,
+            argparse.Namespace(
+                action="delete", id=bill["id"], name=None, amount=None, currency=None, due_day=None
+            ),
+        )
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT id FROM recurring_bills WHERE id = ?", (bill["id"],)
+            ).fetchone()
+        )
+
     def test_rate_card_update_round_trip_and_validation(self):
         me.cmd_rate(
             self.conn,
@@ -253,6 +378,41 @@ class MigrationTests(unittest.TestCase):
                     self.assertIsNone(row["agreed_rate_amount"])
                     self.assertIsNone(row["agreed_rate_unit"])
                     self.assertIsNone(row["rate_card_notes"])
+                finally:
+                    conn.close()
+
+    def test_goals_migration_adds_tables_and_preserves_legacy_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "me"
+            legacy_fixture(legacy / "me.db", with_blocker=True)
+            with data_env(root, legacy):
+                conn = me.get_db()
+                try:
+                    self.assertEqual(me.schema_version(conn), me.latest_schema_version())
+                    self.assertTrue({"earnings_goals", "recurring_bills"} <= tables(conn))
+                    goal_columns = {
+                        row[1] for row in conn.execute("PRAGMA table_info(earnings_goals)")
+                    }
+                    self.assertTrue(
+                        {"month", "target_amount", "currency", "updated_at"} <= goal_columns
+                    )
+                    bill_columns = {
+                        row[1] for row in conn.execute("PRAGMA table_info(recurring_bills)")
+                    }
+                    self.assertTrue(
+                        {"id", "name", "amount", "currency", "due_day", "active"}
+                        <= bill_columns
+                    )
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM payouts").fetchone()[0], 1
+                    )
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM earnings_goals").fetchone()[0], 0
+                    )
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM recurring_bills").fetchone()[0], 0
+                    )
                 finally:
                     conn.close()
 

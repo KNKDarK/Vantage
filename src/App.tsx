@@ -398,7 +398,15 @@ export default function App() {
   const updatePlatform = useCallback(
     async (
       platformId: string,
-      patch: { status?: string | null; nextAction?: string | null; blocker?: string | null }
+      patch: {
+        status?: string | null;
+        nextAction?: string | null;
+        blocker?: string | null;
+        agreedRateCurrency?: string | null;
+        agreedRateAmount?: string | null;
+        agreedRateUnit?: string | null;
+        rateCardNotes?: string | null;
+      }
     ): Promise<boolean> => {
       try {
         absorb(
@@ -406,7 +414,13 @@ export default function App() {
             platformId,
             patch.status ?? null,
             patch.nextAction ?? null,
-            patch.blocker ?? null
+            patch.blocker ?? null,
+            {
+              agreedRateCurrency: patch.agreedRateCurrency ?? null,
+              agreedRateAmount: patch.agreedRateAmount ?? null,
+              agreedRateUnit: patch.agreedRateUnit ?? null,
+              rateCardNotes: patch.rateCardNotes ?? null,
+            }
           )
         );
         return true;

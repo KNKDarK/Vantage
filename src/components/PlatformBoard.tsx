@@ -2,13 +2,30 @@ import { useState } from "react";
 import type { Dashboard, PlatformRate } from "../lib/types";
 import { mins, relTime, titleCase } from "../lib/format";
 import { formatMinorUnits } from "../lib/money";
+import {
+  comparisonActualText,
+  formatAgreedRate,
+  initialRateDraft,
+  parseAgreedRateAmount,
+  varianceLabel,
+  varianceTone,
+  type AgreedRateDraft,
+} from "../lib/rateCard";
 import { EmptyState, ResizablePanel } from "./ui";
 
 type Props = {
   data: Dashboard;
   onUpdate: (
     platformId: string,
-    patch: { status?: string; nextAction?: string }
+    patch: {
+      status?: string | null;
+      nextAction?: string | null;
+      blocker?: string | null;
+      agreedRateCurrency?: string | null;
+      agreedRateAmount?: string | null;
+      agreedRateUnit?: string | null;
+      rateCardNotes?: string | null;
+    }
   ) => Promise<boolean>;
   onEarn: (base: number, x?: number, y?: number, color?: string) => void;
   notify: (message: string, tone: "ok" | "err") => void;
@@ -58,6 +75,9 @@ export default function PlatformBoard({
 }: Props) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [rateDrafts, setRateDrafts] = useState<Record<string, AgreedRateDraft>>({});
+  const [editingRateId, setEditingRateId] = useState<string | null>(null);
+  const [savingRateId, setSavingRateId] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("open");
 
   const openRows = data.platforms.filter((row) => row.status === "pending" || row.status === "assessment");
@@ -103,6 +123,56 @@ export default function PlatformBoard({
     if (!ok) return;
     onEarn(100, rect.left, rect.top, "#00FF9D");
     notify(`${titleCase(row.platformId).toUpperCase()} GATE BREACHED // +100 XP`, "ok");
+  }
+
+  function toggleRateEditor(row: PlatformRate) {
+    if (editingRateId === row.platformId) {
+      setEditingRateId(null);
+      return;
+    }
+    setRateDrafts((current) => ({
+      ...current,
+      [row.platformId]: initialRateDraft(row),
+    }));
+    setEditingRateId(row.platformId);
+  }
+
+  function updateRateDraft(platformId: string, patch: Partial<AgreedRateDraft>) {
+    setRateDrafts((current) => {
+      const base = current[platformId];
+      if (!base) return current;
+      return { ...current, [platformId]: { ...base, ...patch } };
+    });
+  }
+
+  async function saveRateCard(row: PlatformRate) {
+    const draft = rateDrafts[row.platformId];
+    if (!draft) return;
+    const parsed = parseAgreedRateAmount(draft.amount);
+    if (!parsed.ok) {
+      notify(parsed.error, "err");
+      return;
+    }
+    setSavingRateId(row.platformId);
+    try {
+      const ok = await onUpdate(row.platformId, {
+        agreedRateCurrency: parsed.value === "" ? "" : draft.currency,
+        agreedRateAmount: parsed.value,
+        agreedRateUnit: parsed.value === "" ? "" : draft.unit,
+        rateCardNotes: draft.notes.trim(),
+      });
+      if (ok) {
+        notify(`${titleCase(row.platformId).toUpperCase()} RATE CARD SAVED`, "ok");
+        setEditingRateId(null);
+        setRateDrafts((current) => {
+          const copy = { ...current };
+          delete copy[row.platformId];
+          return copy;
+        });
+      }
+    } finally {
+      setSavingRateId(null);
+    }
   }
 
   const filterButton = (key: Filter, label: string, count: number) => (
@@ -153,6 +223,23 @@ export default function PlatformBoard({
           const code = `RG-${String(index + 1).padStart(2, "0")}`;
           const hasYield =
             row.unbilledMins > 0 || row.usdCentsPerHr > 0 || row.effectiveInrPaisePerHr > 0;
+          const rateDraft = rateDrafts[row.platformId] ?? initialRateDraft(row);
+          const rateEditing = editingRateId === row.platformId;
+          const hasAgreedRate = row.agreedRateAmount !== null;
+          const agreedLabel = formatAgreedRate(
+            row.agreedRateCurrency,
+            row.agreedRateAmount,
+            row.agreedRateUnit
+          );
+          const actualLabel = comparisonActualText(row);
+          const varianceText = varianceLabel(row.agreedRateVariancePct);
+          const varianceToneValue = varianceTone(row.agreedRateVariancePct);
+          const varianceCls =
+            varianceToneValue === "under"
+              ? "border-rose-400/45 bg-rose-500/15 text-rose-300"
+              : varianceToneValue === "over"
+                ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-300"
+                : "border-white/12 bg-white/[0.04] text-slate-300";
 
           return (
             <div
@@ -223,6 +310,116 @@ export default function PlatformBoard({
                     ⚠ {row.blocker}
                   </p>
                 ) : null}
+
+                <div className="space-y-1.5 border-t border-white/10 pt-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[9px] font-bold uppercase tracking-widest text-slate-500">
+                      RATE CARD
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => toggleRateEditor(row)}
+                      className="cursor-pointer font-mono text-[9px] font-bold uppercase tracking-wider text-cyan-300 transition hover:text-cyan-100"
+                    >
+                      {rateEditing ? "CLOSE" : "EDIT"}
+                    </button>
+                  </div>
+
+                  {rateEditing ? (
+                    <div className="space-y-1.5">
+                      <div className="grid grid-cols-[minmax(0,1fr)_4.5rem_4.5rem] gap-1.5">
+                        <input
+                          value={rateDraft.amount}
+                          onChange={(e) =>
+                            updateRateDraft(row.platformId, { amount: e.target.value })
+                          }
+                          placeholder="Amount"
+                          inputMode="decimal"
+                          aria-label="Agreed rate amount"
+                          className={`field num ${privacyMode ? "privacy-mask" : ""}`}
+                        />
+                        <select
+                          value={rateDraft.currency}
+                          onChange={(e) =>
+                            updateRateDraft(row.platformId, {
+                              currency: e.target.value as AgreedRateDraft["currency"],
+                            })
+                          }
+                          aria-label="Agreed rate currency"
+                          className="field"
+                        >
+                          <option value="USD">USD</option>
+                          <option value="INR">INR</option>
+                        </select>
+                        <select
+                          value={rateDraft.unit}
+                          onChange={(e) =>
+                            updateRateDraft(row.platformId, {
+                              unit: e.target.value as AgreedRateDraft["unit"],
+                            })
+                          }
+                          aria-label="Agreed rate unit"
+                          className="field"
+                        >
+                          <option value="hr">/hr</option>
+                          <option value="task">/task</option>
+                        </select>
+                      </div>
+                      <textarea
+                        value={rateDraft.notes}
+                        onChange={(e) =>
+                          updateRateDraft(row.platformId, { notes: e.target.value })
+                        }
+                        placeholder="Payment terms, retainer, unpaid notes…"
+                        rows={2}
+                        aria-label="Rate card notes"
+                        className={`field week-plan-textarea ${privacyMode ? "privacy-mask" : ""}`}
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        {savingRateId === row.platformId ? (
+                          <span className="font-mono text-[9px] uppercase text-cyan-300">
+                            saving…
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => void saveRateCard(row)}
+                          disabled={savingRateId === row.platformId}
+                          className="cursor-pointer border border-cyan-400/45 bg-cyan-400/15 px-2 py-1 font-display text-[10px] font-bold uppercase tracking-wider text-cyan-200 transition hover:bg-cyan-400 hover:text-black disabled:cursor-default disabled:opacity-50"
+                        >
+                          SAVE RATE
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-300">
+                        <span className={privacyMode && hasAgreedRate ? "privacy-mask" : ""}>
+                          {hasAgreedRate ? `Agreed ${agreedLabel}` : agreedLabel}
+                        </span>
+                        {actualLabel ? (
+                          <span className="text-slate-500">{actualLabel}</span>
+                        ) : null}
+                        {varianceText ? (
+                          <span className={`border px-1.5 py-0.5 ${varianceCls}`}>
+                            {varianceText}
+                          </span>
+                        ) : row.agreedRateUnit === "task" && hasAgreedRate ? (
+                          <span className="text-slate-500">no hourly comparison</span>
+                        ) : null}
+                      </div>
+                      {row.rateCardNotes ? (
+                        <p
+                          className={`border-l-2 border-slate-600 pl-2 font-mono text-[10px] text-slate-400 ${
+                            privacyMode ? "privacy-mask" : ""
+                          }`}
+                        >
+                          {row.rateCardNotes}
+                        </p>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center justify-between border-t border-white/10 pt-2">

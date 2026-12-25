@@ -49,6 +49,13 @@ body {
   font-feature-settings: "tnum";
 }
 
+/* Blur sensitive amounts and note text during screen sharing. */
+.privacy-mask {
+  filter: blur(6px);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* ---------- tactical HUD surfaces ---------- */
 [data-hud-modal="open"] {
   color-scheme: dark;

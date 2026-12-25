@@ -151,6 +151,8 @@ export default function PlatformBoard({
           const draft = drafts[row.platformId] ?? row.nextAction ?? "";
           const dirty = drafts[row.platformId] !== undefined && draft.trim() !== (row.nextAction ?? "");
           const code = `RG-${String(index + 1).padStart(2, "0")}`;
+          const hasYield =
+            row.unbilledMins > 0 || row.usdCentsPerHr > 0 || row.effectiveInrPaisePerHr > 0;
 
           return (
             <div
@@ -224,32 +226,28 @@ export default function PlatformBoard({
               </div>
 
               <div className="flex items-center justify-between border-t border-white/10 pt-2">
-                <div className="font-mono text-[10px] text-slate-500">
-                  {privacyMode ? (
-                    <span>no yield yet</span>
-                  ) : (
-                    <span className="flex flex-wrap items-center gap-1.5">
-                      {row.unbilledMins > 0 ? (
-                        <span className="text-amber-300">{mins(row.unbilledMins)} unbilled</span>
-                      ) : null}
-                      {row.usdCentsPerHr > 0 ? (
-                        <span>{formatMinorUnits(row.usdCentsPerHr, "USD")}/hr</span>
-                      ) : null}
-                      {row.effectiveInrPaisePerHr > 0 ? (
-                        <span
-                          title="Effective hourly rate: net payouts in INR divided by tracked session hours"
-                          className="border border-emerald-400/40 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300"
-                        >
-                          EFF {formatMinorUnits(row.effectiveInrPaisePerHr, "INR")}/hr
-                        </span>
-                      ) : null}
-                      {row.unbilledMins <= 0 &&
-                      row.usdCentsPerHr <= 0 &&
-                      row.effectiveInrPaisePerHr <= 0 ? (
-                        <span>no yield yet</span>
-                      ) : null}
-                    </span>
-                  )}
+                <div
+                  className={`font-mono text-[10px] text-slate-500 ${
+                    privacyMode && hasYield ? "privacy-mask" : ""
+                  }`}
+                >
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    {row.unbilledMins > 0 ? (
+                      <span className="text-amber-300">{mins(row.unbilledMins)} unbilled</span>
+                    ) : null}
+                    {row.usdCentsPerHr > 0 ? (
+                      <span>{formatMinorUnits(row.usdCentsPerHr, "USD")}/hr</span>
+                    ) : null}
+                    {row.effectiveInrPaisePerHr > 0 ? (
+                      <span
+                        title="Effective hourly rate: net payouts in INR divided by tracked session hours"
+                        className="border border-emerald-400/40 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300"
+                      >
+                        EFF {formatMinorUnits(row.effectiveInrPaisePerHr, "INR")}/hr
+                      </span>
+                    ) : null}
+                    {!hasYield ? <span>no yield yet</span> : null}
+                  </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <span

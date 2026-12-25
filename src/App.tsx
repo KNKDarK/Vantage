@@ -35,7 +35,7 @@ import {
   type Currency,
 } from "./lib/cockpit";
 import { loadTodos as parseTodos, TODO_STORAGE_KEY } from "./lib/todos";
-import { buildRigLabels, maskMoneyText, maskRigName, readPrivacyMask, writePrivacyMask } from "./lib/privacy";
+import { buildRigLabels, maskRigName, readPrivacyMask, writePrivacyMask } from "./lib/privacy";
 import Ambient from "./components/Ambient";
 import CommandBar from "./components/CommandBar";
 import TodayBlock from "./components/TodayBlock";
@@ -459,7 +459,6 @@ export default function App() {
 
   const rigLabels = buildRigLabels((data?.platforms ?? []).map((p) => p.platformId));
   const rigLabel = (id: string) => (privacyMode ? maskRigName(id, rigLabels, true) : id);
-  const maskMoney = (value: string) => maskMoneyText(value, privacyMode);
 
   const runReview = useCallback(async () => {
     setReviewing(true);
@@ -504,14 +503,20 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && key === "p") {
+        e.preventDefault();
+        if (!e.repeat) setPrivacyMode((value) => !value);
+        return;
+      }
       const tag = (document.activeElement?.tagName ?? "").toUpperCase();
       if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
       if (e.key === "Escape") {
         setModal(null);
         return;
       }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (modal || document.querySelector('[data-hud-modal="open"]')) return;
-      const key = e.key.toLowerCase();
       if (key === "l") setModal("work");
       if (key === "p") setModal("payout");
       if (key === "n") setModal("note");
@@ -672,8 +677,6 @@ export default function App() {
           onTogglePrivacy={() => setPrivacyMode((v) => !v)}
           onWipeLogs={() => void wipeLogs()}
           wipingLogs={wipingLogs}
-          rigLabel={rigLabel}
-          maskMoney={maskMoney}
         />
 
         <TodayBlock
@@ -758,7 +761,6 @@ export default function App() {
               reviewing={reviewing}
               privacyMode={privacyMode}
               rigLabel={rigLabel}
-              maskMoney={maskMoney}
             />
           </aside>
         </div>
@@ -780,6 +782,7 @@ export default function App() {
           onSaved={absorb}
           notify={notify}
           onEarn={award}
+          privacyMode={privacyMode}
         />
       ) : null}
       {modal === "note" ? (

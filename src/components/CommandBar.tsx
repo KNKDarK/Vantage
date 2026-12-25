@@ -7,7 +7,7 @@ import { formatMinorUnits } from "../lib/money";
 import { categoryLabel } from "../lib/schedule";
 import { audio } from "../lib/audio";
 import { rankName, type Currency } from "../lib/cockpit";
-import { Chevron, Sparkles, Spinner, Timer } from "./icons";
+import { Chevron, Eye, EyeOff, Sparkles, Spinner, Timer } from "./icons";
 
 type BlockRequest = { mins: number; platformId: string | null; nonce: number };
 
@@ -38,8 +38,6 @@ type Props = {
   onTogglePrivacy: () => void;
   onWipeLogs: () => void;
   wipingLogs: boolean;
-  rigLabel: (id: string) => string;
-  maskMoney: (value: string) => string;
 };
 
 const PRESETS = [25, 30, 50, 90] as const;
@@ -276,13 +274,15 @@ export default function CommandBar({
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
             <span>
               YIELD:{" "}
-              {currency === "USD"
-                ? formatMinorUnits(data.kpis.totalUsdCents, "USD")
-                : formatMinorUnits(data.kpis.totalInrPaise, "INR")}{" "}
-              <span className="text-emerald-200/70">
-                ({currency === "USD"
-                  ? formatMinorUnits(data.kpis.usdCentsPerHr, "USD")
-                  : formatMinorUnits(data.kpis.blendedInrPaisePerHr, "INR")}/hr)
+              <span className={privacyMode ? "privacy-mask" : undefined}>
+                {currency === "USD"
+                  ? formatMinorUnits(data.kpis.totalUsdCents, "USD")
+                  : formatMinorUnits(data.kpis.totalInrPaise, "INR")}{" "}
+                <span className="text-emerald-200/70">
+                  ({currency === "USD"
+                    ? formatMinorUnits(data.kpis.usdCentsPerHr, "USD")
+                    : formatMinorUnits(data.kpis.blendedInrPaisePerHr, "INR")}/hr)
+                </span>
               </span>
             </span>
           </button>
@@ -568,14 +568,22 @@ export default function CommandBar({
                 audio.click();
                 onTogglePrivacy();
               }}
-              className={`cursor-pointer border px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider transition ${
+              aria-pressed={privacyMode}
+              aria-label={privacyMode ? "Disable privacy mode" : "Enable privacy mode"}
+              aria-keyshortcuts="Control+Shift+P"
+              className={`flex cursor-pointer items-center gap-1.5 border px-3 py-2 font-mono text-xs font-bold uppercase tracking-wider transition ${
                 privacyMode
                   ? "border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
                   : "border-white/15 bg-cyber-elevated text-slate-300 hover:border-cyan-400/50 hover:text-white"
               }`}
-              title="Toggle Demo / Streamer Mode (mask platform names, payouts, and digests)"
+              title={
+                privacyMode
+                  ? "Privacy mode on (Ctrl+Shift+P). Click to reveal amounts, notes and rig names."
+                  : "Privacy mode off (Ctrl+Shift+P). Click to blur amounts, notes and rig names."
+              }
             >
-              {privacyMode ? "INTEL MASKED" : "MASK INTEL"}
+              {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <span>{privacyMode ? "PRIVACY ON" : "PRIVACY OFF"}</span>
             </button>
 
             {confirmWipe ? (

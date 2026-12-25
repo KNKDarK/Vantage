@@ -98,6 +98,18 @@ export type RecurringBill = {
   active: boolean;
 };
 
+export type PayoutRow = {
+  id: number;
+  platformId: string | null;
+  paidAt: string;
+  amountUsdCents: number;
+  settledInrPaise: number | null;
+  grossAmount: number | null;
+  feeAmount: number;
+  fxRate: number | null;
+  netInr: number | null;
+};
+
 export type Dashboard = {
   today: string;
   pipeline: PipelineRow[];
@@ -111,6 +123,7 @@ export type Dashboard = {
   weeklyTargetHours?: number | null;
   monthlyGoal: MonthlyGoal;
   recurringBills: RecurringBill[];
+  payouts: PayoutRow[];
 };
 
 export type StartupStatus = {

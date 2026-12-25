@@ -65,7 +65,6 @@ type Props = {
   reviewing: boolean;
   privacyMode: boolean;
   rigLabel: (id: string) => string;
-  maskMoney: (value: string) => string;
 };
 
 export default function NotesTimeline({
@@ -81,7 +80,6 @@ export default function NotesTimeline({
   reviewing,
   privacyMode,
   rigLabel,
-  maskMoney,
 }: Props) {
   const openRigs = dashboard.platforms.filter(
     (platform) => platform.status === "pending" || platform.status === "assessment"
@@ -142,7 +140,9 @@ export default function NotesTimeline({
           <div className="border-l-2 border-emerald-400 bg-black/60 p-2.5">
             <span className="font-mono font-bold uppercase text-emerald-300">LOOT CONFIRMED:</span>{" "}
             <span className="text-slate-200">
-              {maskMoney(formatMinorUnits(dashboard.kpis.totalUsdCents, "USD"))} ({maskMoney(formatMinorUnits(dashboard.kpis.totalInrPaise, "INR"))}) settled across{" "}
+              <span className={privacyMode ? "privacy-mask" : undefined}>
+                {formatMinorUnits(dashboard.kpis.totalUsdCents, "USD")} ({formatMinorUnits(dashboard.kpis.totalInrPaise, "INR")})
+              </span>{" "}settled across{" "}
               {dashboard.kpis.activePlatforms} active rigs. {mins(dashboard.kpis.totalMins)} tracked,{" "}
               {mins(dashboard.kpis.unbilledMins)} unbilled.
             </span>
@@ -173,7 +173,9 @@ export default function NotesTimeline({
                       {privacyMode ? rigLabel(platform.platformId) : titleCase(platform.platformId)}
                     </strong>
                     {platform.nextAction ? (
-                      <span className="text-slate-400"> — {platform.nextAction}</span>
+                      <span className={`text-slate-400 ${privacyMode ? "privacy-mask" : ""}`}>
+                        {" "}— {platform.nextAction}
+                      </span>
                     ) : (
                       <span className="text-slate-400">
                         {" "}
@@ -203,9 +205,9 @@ export default function NotesTimeline({
                 </span>
               </div>
               <div className="max-h-36 overflow-auto pr-1">
-                <div className={privacyMode ? "blur-sm select-none" : ""}>
-            <Markdown>{typedDigest.shown}</Markdown>
-          </div>
+                <div className={privacyMode ? "privacy-mask" : undefined}>
+                  <Markdown>{typedDigest.shown}</Markdown>
+                </div>
               </div>
             </div>
           ) : null}
@@ -278,15 +280,19 @@ export default function NotesTimeline({
                   {relTime(note.createdAt)}
                 </span>
               </div>
-              <h4 className="font-display text-xs font-bold text-white sm:text-sm">
-                {privacyMode ? maskMoney(note.title) : note.title}
+              <h4
+                className={`font-display text-xs font-bold text-white sm:text-sm ${
+                  privacyMode ? "privacy-mask" : ""
+                }`}
+              >
+                {note.title}
               </h4>
               {note.platformId ? (
                 <span className="inline-block border border-white/10 bg-black/50 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-400">
                   {privacyMode ? rigLabel(note.platformId) : titleCase(note.platformId)}
                 </span>
               ) : null}
-              <div className={`text-slate-400 ${privacyMode ? "blur-sm select-none" : ""}`}>
+              <div className={`text-slate-400 ${privacyMode ? "privacy-mask" : ""}`}>
                 <Markdown>{note.bodyMd}</Markdown>
               </div>
             </article>

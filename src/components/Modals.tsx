@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { Dashboard } from "../lib/types";
 import { api, errorText } from "../lib/api";
 import { formatMinorUnits, parseMinorUnits, usdCentsToXp } from "../lib/money";
+import { maskMoneyText } from "../lib/privacy";
 import { Chevron, Spinner } from "./icons";
 
 type ShellProps = {
@@ -183,7 +184,14 @@ export function LogWorkModal({ dashboard, onClose, onSaved, notify, onEarn }: Co
   );
 }
 
-export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: CommonProps) {
+export function PayoutModal({
+  dashboard,
+  onClose,
+  onSaved,
+  notify,
+  onEarn,
+  privacyMode,
+}: CommonProps & { privacyMode: boolean }) {
   const platformIds = dashboard.platforms.map((p) => p.platformId);
   const [platformId, setPlatformId] = useState(platformIds[0] ?? "");
   const [amount, setAmount] = useState("");
@@ -245,7 +253,10 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
       });
       onSaved(d);
       onEarn(usdCentsToXp(usdCents), window.innerWidth / 2, 140, "#00FF9D");
-      notify(`Recorded ${formatMinorUnits(usdCents, "USD")} from ${platformId}.`, "ok");
+      notify(
+        `Recorded ${maskMoneyText(formatMinorUnits(usdCents, "USD"), privacyMode)} from ${platformId}.`,
+        "ok"
+      );
       onClose();
     } catch (err) {
       notify(errorText(err), "err");
@@ -271,7 +282,7 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               placeholder="0.00"
-              className="field num font-mono"
+              className={`field num font-mono ${privacyMode ? "privacy-mask" : ""}`}
             />
           </div>
           <div>
@@ -283,7 +294,7 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
               value={gross}
               onChange={(e) => setGross(e.target.value)}
               placeholder="optional"
-              className="field num font-mono"
+              className={`field num font-mono ${privacyMode ? "privacy-mask" : ""}`}
             />
           </div>
           <div>
@@ -295,7 +306,7 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
               value={fee}
               onChange={(e) => setFee(e.target.value)}
               placeholder="optional"
-              className="field num font-mono"
+              className={`field num font-mono ${privacyMode ? "privacy-mask" : ""}`}
             />
           </div>
           <div>
@@ -307,7 +318,7 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
               value={fxRate}
               onChange={(e) => setFxRate(e.target.value)}
               placeholder="optional"
-              className="field num font-mono"
+              className={`field num font-mono ${privacyMode ? "privacy-mask" : ""}`}
             />
           </div>
         </div>
@@ -320,12 +331,15 @@ export function PayoutModal({ dashboard, onClose, onSaved, notify, onEarn }: Com
             value={settled}
             onChange={(e) => setSettled(e.target.value)}
             placeholder="optional, auto-calculated from gross, fee and FX rate"
-            className="field num font-mono"
+            className={`field num font-mono ${privacyMode ? "privacy-mask" : ""}`}
           />
         </div>
         {previewNetPaise !== null ? (
           <p className="border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200">
-            Net INR preview: {formatMinorUnits(previewNetPaise, "INR")}
+            Net INR preview:{" "}
+            <span className={privacyMode ? "privacy-mask" : undefined}>
+              {formatMinorUnits(previewNetPaise, "INR")}
+            </span>
           </p>
         ) : null}
         <p className="text-[10.5px] leading-relaxed text-slate-500">

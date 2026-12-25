@@ -1,0 +1,203 @@
+#!/usr/bin/env sh
+# Pre-commit hooks aligned to Vantage CI pipelines (see .github/workflows/).
+# Optimized: runs only stages relevant to staged files.
+#
+# Pipelines covered (mapped 1:1 to CI):
+#   1) verify        - frontend typecheck/bundle, lint, tests; rust fmt, clippy, tests; python tests
+#   2) audit         - npm audit (prod deps) + cargo audit (runs when lockfiles/deps change, or FULL=1)
+#   3) installers    - Windows MSI/NSIS build (skipped by default; heavy/packaging-only). Run with INSTALLERS=1.
+#   4) release       - verify + version/tag sanity checks + installer build/sign/publish steps.
+#                      Local pre-commit runs verify+version checks; signing/publish are CI-only (needs secrets).
+#   5) ethicalcheck  - manual API scan (no hosted OpenAPI spec for this desktop app). Skipped locally; run via workflow_dispatch.
+#
+# Controls:
+#   FULL=1         Run all applicable local checks regardless of staged files.
+#   INSTALLERS=1   Also build Windows installers (pipeline 3/4 packaging step). Slow.
+#   SKIP_AUDIT=1   Skip dependency audit even if lockfiles changed.
+#   FAST=1         Verify only (skip audit/release metadata/installer checks).
+set -eu
+
+if [ "${VANTAGE_HOOK_RUNNING:-}" = "1" ]; then
+  exit 0
+fi
+export VANTAGE_HOOK_RUNNING=1
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+# Collect staged files (Added/Copied/Modified/Renamed). Empty on no staged changes.
+STAGED="$(git diff --cached --name-only --diff-filter=ACMR || true)"
+if [ -z "$STAGED" ] && [ "${FULL:-0}" != "1" ]; then
+  echo "[pre-commit] No staged files; nothing to check."
+  exit 0
+fi
+
+has_match() {
+  pattern="$1"
+  if [ "${FULL:-0}" = "1" ]; then
+    return 0
+  fi
+  echo "$STAGED" | grep -E "$pattern" >/dev/null 2>&1
+}
+
+run() {
+  name="$1"
+  shift
+  echo ""
+  echo "==> $name"
+  "$@"
+}
+
+skip() {
+  name="$1"
+  reason="$2"
+  echo ""
+  echo "--> $name [skip] $reason"
+}
+
+fail=0
+
+echo "[pre-commit] Vantage pipeline checks (optimized)"
+echo "[pre-commit] Repo: $ROOT"
+
+# -----------------------------
+# Pipeline 1: Verify (CI)
+# -----------------------------
+FRONTEND_CHANGED=0
+RUST_CHANGED=0
+PY_CHANGED=0
+
+if has_match '^(src/|public/|index\.html|package\.json|package-lock\.json|tsconfig\.json|vite\.config\.ts|eslint\.config\.js)'; then
+  FRONTEND_CHANGED=1
+fi
+if has_match '^(src-tauri/|Cargo\.lock)'; then
+  RUST_CHANGED=1
+fi
+if has_match '(\.py$|^tests/|^migrations/|^me\.py$|^config\.example\.json$)'; then
+  PY_CHANGED=1
+fi
+
+# Frontend verify (same checks as CI verify job)
+if [ "$FRONTEND_CHANGED" = "1" ]; then
+  # npm ci is CI-specific; locally prefer existing node_modules for speed.
+  if [ ! -d node_modules ]; then
+    run "verify/frontend: install deps (node_modules missing)" npm ci
+  else
+    skip "verify/frontend: npm ci" "node_modules present (use 'npm ci' manually for a clean CI-like install)"
+  fi
+  run "verify/frontend: typecheck & bundle (npm run build)" npm run build
+  run "verify/frontend: lint (npm run lint)" npm run lint
+  run "verify/frontend: tests (npm test)" npm test
+else
+  skip "verify/frontend" "no staged frontend changes"
+fi
+
+# Rust verify (same checks as CI verify job)
+if [ "$RUST_CHANGED" = "1" ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    run "verify/rust: fmt check" cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+    run "verify/rust: clippy -D warnings" cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+    run "verify/rust: tests" cargo test --manifest-path src-tauri/Cargo.toml
+  else
+    echo "==> verify/rust [FAILED] cargo not found but Rust files are staged"
+    fail=1
+  fi
+else
+  skip "verify/rust" "no staged Rust changes"
+fi
+
+# Python verify (same check as CI verify job)
+if [ "$PY_CHANGED" = "1" ]; then
+  PYTHON=""
+  if command -v python >/dev/null 2>&1; then
+    PYTHON="python"
+  elif command -v py >/dev/null 2>&1; then
+    PYTHON="py -3"
+  fi
+  if [ -n "$PYTHON" ]; then
+    run "verify/python: unittest discovery (tests/)" $PYTHON -m unittest discover -s tests -v
+  else
+    echo "==> verify/python [FAILED] python not found but Python/tests files are staged"
+    fail=1
+  fi
+else
+  skip "verify/python" "no staged Python/test changes"
+fi
+
+# -----------------------------
+# Pipeline 2: Dependency audit (CI)
+# -----------------------------
+if [ "${FAST:-0}" = "1" ]; then
+  skip "audit" "FAST=1"
+elif [ "${SKIP_AUDIT:-0}" = "1" ]; then
+  skip "audit" "SKIP_AUDIT=1"
+elif has_match '^(package\.json|package-lock\.json|src-tauri/Cargo\.toml|src-tauri/Cargo\.lock)$'; then
+  # npm audit (matches CI: shipped deps, high+)
+  if [ -d node_modules ]; then
+    run "audit/npm: npm audit --omit=dev --audit-level=high" npm audit --omit=dev --audit-level=high
+  else
+    skip "audit/npm" "node_modules missing (run npm ci to audit exactly as CI)"
+  fi
+  # cargo audit (matches CI)
+  if command -v cargo-audit >/dev/null 2>&1; then
+    run "audit/cargo: cargo audit" cargo audit --file src-tauri/Cargo.lock
+  elif command -v cargo >/dev/null 2>&1; then
+    skip "audit/cargo" "cargo-audit not installed (CI installs it). Install: cargo install cargo-audit --locked"
+  else
+    skip "audit/cargo" "cargo not found"
+  fi
+else
+  skip "audit" "no dependency/lockfile changes (set FULL=1 to force)"
+fi
+
+# -----------------------------
+# Pipeline 3: Windows installers (CI)
+# -----------------------------
+if [ "${INSTALLERS:-0}" = "1" ]; then
+  if has_match '^(src/|public/|src-tauri/|package\.json|package-lock\.json|vite\.config\.ts|tsconfig\.json|index\.html)$' || [ "${FULL:-0}" = "1" ]; then
+    run "installers/windows: build MSI & NSIS (slow)" npm run tauri build -- --bundles msi,nsis
+  else
+    skip "installers/windows" "no app/build changes"
+  fi
+else
+  skip "installers/windows" "packaging-only; set INSTALLERS=1 to build MSI/NSIS locally"
+fi
+
+# -----------------------------
+# Pipeline 4: Release (CI) - local-safe checks
+# -----------------------------
+if [ "${FAST:-0}" = "1" ]; then
+  skip "release" "FAST=1"
+elif has_match '^(package\.json|src-tauri/tauri\.conf\.json|src-tauri/Cargo\.toml|CHANGELOG\.md|RELEASING\.md|\.github/workflows/release\.yml)$' || [ "${FULL:-0}" = "1" ]; then
+  # Version consistency check (mirrors release tag gate; local-safe)
+  run "release: version consistency check" node --input-type=module -e "
+    import fs from 'fs';
+    const pkg = JSON.parse(fs.readFileSync('package.json','utf8'));
+    const tauri = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8'));
+    const cargo = fs.readFileSync('src-tauri/Cargo.toml','utf8');
+    const m = cargo.match(/^version\\s*=\\s*\\\"([^\\\"]+)\\\"/m);
+    const cargoVer = m ? m[1] : null;
+    const problems = [];
+    if (tauri.version !== pkg.version) problems.push('tauri.conf.json version ' + tauri.version + ' != package.json ' + pkg.version);
+    if (cargoVer !== pkg.version) problems.push('src-tauri/Cargo.toml version ' + cargoVer + ' != package.json ' + pkg.version);
+    if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
+    console.log('versions aligned: ' + pkg.version);
+  "
+  skip "release: sign/publish" "CI-only (requires Windows cert secrets + GitHub release permissions)"
+else
+  skip "release" "no release/version file changes (set FULL=1 to force)"
+fi
+
+# -----------------------------
+# Pipeline 5: EthicalCheck (manual workflow)
+# -----------------------------
+skip "ethicalcheck" "manual workflow_dispatch only; desktop app has no hosted OpenAPI/Postman spec to scan"
+
+if [ "$fail" -ne 0 ]; then
+  echo ""
+  echo "[pre-commit] FAILED. Fix the issues above or use 'git commit --no-verify' for an intentional bypass."
+  exit 1
+fi
+
+echo ""
+echo "[pre-commit] All applicable pipeline checks passed."

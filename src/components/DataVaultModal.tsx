@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import pkg from "../../package.json";
 import { api, errorText } from "../lib/api";
 import { isValidTimezone } from "../lib/format";
 import { financialYearOptions } from "../lib/financialYear";
@@ -6,10 +7,13 @@ import type {
   AiPrompts,
   BackupEntry,
   GpuStatus,
+  UpdateCheckResult,
   UserPreferences,
   ValidationReport,
 } from "../lib/types";
 import type { Currency } from "../lib/cockpit";
+
+const APP_VERSION = pkg.version;
 
 type Props = {
   open: boolean;
@@ -56,6 +60,8 @@ export default function DataVaultModal({
   const [prompts, setPrompts] = useState<AiPrompts | null>(null);
   const [eveningPrompt, setEveningPrompt] = useState("");
   const [weeklyPrompt, setWeeklyPrompt] = useState("");
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   useEffect(() => {
     setCurrency(preferences.currency);
@@ -247,6 +253,26 @@ export default function DataVaultModal({
       notify(errorText(err), "err");
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function handleCheckUpdates() {
+    setCheckingUpdate(true);
+    setUpdateResult(null);
+    try {
+      setUpdateResult(await api.checkForUpdates());
+    } catch {
+      setUpdateResult({
+        status: "error",
+        currentVersion: APP_VERSION,
+        latestVersion: null,
+        releaseUrl: null,
+        releaseDate: null,
+        releaseNotesUrl: null,
+        message: "Could not check for updates right now. Try again later.",
+      });
+    } finally {
+      setCheckingUpdate(false);
     }
   }
 
@@ -691,6 +717,79 @@ export default function DataVaultModal({
                 </div>
               </div>
             )}
+          </section>
+
+          {/* About & manual update check */}
+          <section className="border border-white/10 bg-black/50 p-3.5">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-sky-300">
+                ABOUT VANTAGE
+              </h3>
+              <span className="border border-white/10 bg-black/70 px-2 py-0.5 font-mono text-[10px] font-bold text-slate-300">
+                v{APP_VERSION}
+              </span>
+            </div>
+            <p className="mb-2.5 font-mono text-[11px] text-slate-400">
+              Offline-first. Vantage never checks for updates automatically and sends no telemetry.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => void handleCheckUpdates()}
+                className="cursor-pointer border border-sky-400/45 bg-sky-400/15 px-3 py-1.5 font-mono text-xs font-bold text-sky-200 hover:bg-sky-400/25 disabled:cursor-default disabled:opacity-50"
+              >
+                {checkingUpdate ? "CHECKING…" : "CHECK FOR UPDATES"}
+              </button>
+              {updateResult?.status === "updateAvailable" && updateResult.releaseUrl ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void api
+                      .openExternalUrl(updateResult.releaseUrl ?? "")
+                      .catch((err) => notify(errorText(err), "err"))
+                  }
+                  className="cursor-pointer border border-amber-400/45 bg-amber-400/15 px-3 py-1.5 font-mono text-xs font-bold text-amber-200 hover:bg-amber-400/25"
+                >
+                  OPEN RELEASE PAGE
+                </button>
+              ) : null}
+            </div>
+            <div className="mt-2.5 font-mono text-[11px]">
+              {checkingUpdate ? (
+                <p className="text-slate-400">Checking GitHub Releases…</p>
+              ) : !updateResult ? (
+                <p className="text-slate-500">
+                  No automatic checks. Click to check GitHub Releases.
+                </p>
+              ) : updateResult.status === "upToDate" ? (
+                <p className="border border-emerald-400/35 bg-emerald-500/10 px-2.5 py-1.5 text-emerald-300">
+                  You are up to date on v{updateResult.currentVersion || APP_VERSION}.
+                </p>
+              ) : updateResult.status === "updateAvailable" ? (
+                <div className="space-y-1 border border-amber-400/40 bg-amber-500/10 px-2.5 py-2 text-amber-200">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="border border-amber-400/50 bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-bold uppercase">
+                      NEW VERSION v{updateResult.latestVersion ?? "?"}
+                    </span>
+                    {updateResult.releaseDate ? (
+                      <span className="text-[10px] text-amber-200/80">
+                        Released {updateResult.releaseDate}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="text-[10.5px] leading-relaxed text-amber-100/90">
+                    Current v{updateResult.currentVersion || APP_VERSION}. Updates are manual: open
+                    the release page to download the installer. Vantage never downloads or runs
+                    binaries for you.
+                  </p>
+                </div>
+              ) : (
+                <p className="border border-white/10 bg-black/60 px-2.5 py-1.5 text-slate-400">
+                  {updateResult.message ?? "Update check failed. Try again later."}
+                </p>
+              )}
+            </div>
           </section>
         </div>
       </div>

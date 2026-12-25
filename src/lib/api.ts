@@ -19,6 +19,7 @@ import type {
   DestructiveConfirmation,
   StartupStatus,
   TodoItem,
+  UpdateCheckResult,
   UserPreferences,
   ValidationReport,
   WeekEvaluation,
@@ -155,6 +156,8 @@ export const api = {
     invoke<DestructiveConfirmation>("issue_destructive_confirmation", { action }),
 
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
 
   beginWorkspaceSetup: () => invoke<WorkspaceState>("begin_workspace_setup"),
 

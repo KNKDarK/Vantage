@@ -126,6 +126,18 @@ export type Dashboard = {
   payouts: PayoutRow[];
 };
 
+export type UpdateCheckStatus = "upToDate" | "updateAvailable" | "error";
+
+export type UpdateCheckResult = {
+  status: UpdateCheckStatus;
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseUrl: string | null;
+  releaseDate: string | null;
+  releaseNotesUrl: string | null;
+  message: string | null;
+};
+
 export type StartupStatus = {
   dataDir: string;
   databasePath: string;

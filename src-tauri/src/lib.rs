@@ -6147,6 +6147,358 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Manual update check (strictly opt-in, no automatic checks or telemetry)
+// ---------------------------------------------------------------------------
+
+const UPDATE_RELEASES_API: &str = "https://api.github.com/repos/KNKDarK/Vantage/releases/latest";
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
+const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const UPDATE_RESPONSE_LIMIT_BYTES: usize = 262_144;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheckResult {
+    status: String,
+    current_version: String,
+    latest_version: Option<String>,
+    release_url: Option<String>,
+    release_date: Option<String>,
+    release_notes_url: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<String>,
+}
+
+fn update_user_agent() -> String {
+    format!("Vantage/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn parse_semver_identifiers(raw: &str, numeric_leading_zero_allowed: bool) -> Option<Vec<String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut identifiers = Vec::new();
+    for identifier in raw.split('.') {
+        if identifier.is_empty()
+            || !identifier
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+        let numeric = identifier.chars().all(|c| c.is_ascii_digit());
+        if numeric
+            && !numeric_leading_zero_allowed
+            && identifier.len() > 1
+            && identifier.starts_with('0')
+        {
+            return None;
+        }
+        identifiers.push(identifier.to_string());
+    }
+    Some(identifiers)
+}
+
+/// Parses a SemVer string with an optional leading `v` or `V`. Build metadata
+/// is validated and ignored for precedence, as required by SemVer 2.0.0.
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_prefix = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core_and_pre = match without_prefix.split_once('+') {
+        Some((left, build)) => {
+            parse_semver_identifiers(build, true)?;
+            left
+        }
+        None => without_prefix,
+    };
+    let (core, prerelease_raw) = match core_and_pre.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (core_and_pre, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_semver_number(parts.next()?)?;
+    let minor = parse_semver_number(parts.next()?)?;
+    let patch = parse_semver_number(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let prerelease = match prerelease_raw {
+        Some(raw) => parse_semver_identifiers(raw, false)?,
+        None => Vec::new(),
+    };
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn parse_semver_number(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.chars().all(|c| c.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+impl SemVer {
+    fn canonical(&self) -> String {
+        let mut value = format!("{}.{}.{}", self.major, self.minor, self.patch);
+        if !self.prerelease.is_empty() {
+            value.push('-');
+            value.push_str(&self.prerelease.join("."));
+        }
+        value
+    }
+
+    fn precedence(&self, other: &SemVer) -> std::cmp::Ordering {
+        let core =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core != std::cmp::Ordering::Equal {
+            return core;
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => {
+                for (left, right) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let left_numeric = left.chars().all(|c| c.is_ascii_digit());
+                    let right_numeric = right.chars().all(|c| c.is_ascii_digit());
+                    let order = match (left_numeric, right_numeric) {
+                        (true, true) => left.len().cmp(&right.len()).then_with(|| left.cmp(right)),
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (false, false) => left.cmp(right),
+                    };
+                    if order != std::cmp::Ordering::Equal {
+                        return order;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+fn is_update_available(current: &str, latest: &str) -> Result<bool, String> {
+    let current_version =
+        parse_semver(current).ok_or_else(|| "Current app version is not valid.".to_string())?;
+    let latest_version =
+        parse_semver(latest).ok_or_else(|| "Latest release version is not valid.".to_string())?;
+    Ok(latest_version.precedence(&current_version) == std::cmp::Ordering::Greater)
+}
+
+/// Only release pages inside the Vantage GitHub repository over HTTPS are allowed.
+fn validate_release_url(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty()
+        || text.len() > 2048
+        || text.contains('\0')
+        || text.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Release URL is empty or invalid.".into());
+    }
+    let url = reqwest::Url::parse(text).map_err(|_| "Release URL is not valid.".to_string())?;
+    if url.scheme() != "https" {
+        return Err("Release URL must use HTTPS.".into());
+    }
+    if url.host_str() != Some("github.com") {
+        return Err("Release URL must point to github.com.".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Release URL must not contain credentials.".into());
+    }
+    if url.port().is_some() {
+        return Err("Release URL must not use a custom port.".into());
+    }
+    let path = url.path();
+    if !path.starts_with("/KNKDarK/Vantage/") || path.contains("..") {
+        return Err("Release URL must point to the Vantage repository.".into());
+    }
+    Ok(url.to_string())
+}
+
+fn release_date_from(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let month: u32 = text[5..7].parse().ok()?;
+    let day: u32 = text[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(text[..10].to_string())
+}
+
+fn update_error(current: &str, message: impl Into<String>) -> UpdateCheckResult {
+    UpdateCheckResult {
+        status: "error".into(),
+        current_version: current.to_string(),
+        latest_version: None,
+        release_url: None,
+        release_date: None,
+        release_notes_url: None,
+        message: Some(message.into()),
+    }
+}
+
+fn update_up_to_date(current: &str) -> UpdateCheckResult {
+    UpdateCheckResult {
+        status: "upToDate".into(),
+        current_version: current.to_string(),
+        latest_version: None,
+        release_url: None,
+        release_date: None,
+        release_notes_url: None,
+        message: None,
+    }
+}
+
+fn parse_update_payload(current: &str, body: &str) -> UpdateCheckResult {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return update_error(current, "GitHub returned an invalid response.");
+    };
+    let Some(tag) = value
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+    else {
+        return update_error(
+            current,
+            "GitHub response did not include a release version.",
+        );
+    };
+    let Some(latest) = parse_semver(tag) else {
+        return update_error(current, "Latest release version is not valid.");
+    };
+    let Some(raw_url) = value.get("html_url").and_then(Value::as_str) else {
+        return update_error(current, "GitHub response did not include a release link.");
+    };
+    let Ok(release_url) = validate_release_url(raw_url) else {
+        return update_error(current, "Release link was rejected for safety.");
+    };
+    match is_update_available(current, tag) {
+        Ok(true) => {
+            let release_date = value
+                .get("published_at")
+                .and_then(Value::as_str)
+                .and_then(release_date_from);
+            UpdateCheckResult {
+                status: "updateAvailable".into(),
+                current_version: current.to_string(),
+                latest_version: Some(latest.canonical()),
+                release_url: Some(release_url.clone()),
+                release_date,
+                release_notes_url: Some(release_url),
+                message: None,
+            }
+        }
+        Ok(false) => update_up_to_date(current),
+        Err(message) => update_error(current, message),
+    }
+}
+
+fn read_update_body(response: reqwest::blocking::Response, limit: usize) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut reader = response.take((limit as u64).saturating_add(1));
+    let mut buffer = Vec::new();
+    reader
+        .read_to_end(&mut buffer)
+        .map_err(|_| "Could not read the GitHub response.".to_string())?;
+    if buffer.len() > limit {
+        return Err("GitHub response was too large.".into());
+    }
+    String::from_utf8(buffer).map_err(|_| "GitHub returned an invalid response.".to_string())
+}
+
+fn check_for_updates_blocking() -> UpdateCheckResult {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(UPDATE_CHECK_TIMEOUT)
+        .connect_timeout(UPDATE_CONNECT_TIMEOUT)
+        .user_agent(update_user_agent())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return update_error(&current, "Could not start the update check.");
+    };
+    let response = match client
+        .get(UPDATE_RELEASES_API)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+    {
+        Ok(response) => response,
+        Err(error) => {
+            let message = if error.is_timeout() {
+                "Update check timed out. Check your connection and try again."
+            } else {
+                "Could not reach GitHub. Check your connection and try again."
+            };
+            return update_error(&current, message);
+        }
+    };
+    let status = response.status();
+    let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|value| value.to_str().ok())
+                == Some("0"));
+    if rate_limited {
+        return update_error(&current, "GitHub rate limit reached. Try again later.");
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return update_error(&current, "No published release was found on GitHub.");
+    }
+    if !status.is_success() {
+        return update_error(
+            &current,
+            format!(
+                "GitHub returned an unexpected response (HTTP {}).",
+                status.as_u16()
+            ),
+        );
+    }
+    match read_update_body(response, UPDATE_RESPONSE_LIMIT_BYTES) {
+        Ok(body) => parse_update_payload(&current, &body),
+        Err(message) => update_error(&current, message),
+    }
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(check_for_updates_blocking)
+        .await
+        .map_err(|error| format!("Update check task failed: {error}"))
+}
+
+// ---------------------------------------------------------------------------
 // Crash reporting
 // ---------------------------------------------------------------------------
 
@@ -6680,7 +7032,8 @@ pub fn run() {
             update_ai_prompts,
             export_json,
             export_csv,
-            save_receipt
+            save_receipt,
+            check_for_updates
         ])
         .run(tauri::generate_context!())
         .expect("error while running Vantage");
@@ -10090,6 +10443,123 @@ finally:
         assert!(sessions_csv.contains("2026-05-01"), "{sessions_csv}");
         assert!(!sessions_csv.contains("2026-03-15"), "{sessions_csv}");
         assert!(export_csv_to_dir(&conn, &out, Some("FY2026-28")).is_err());
+    }
+
+    #[test]
+    fn semver_parsing_and_comparison_are_safe() {
+        assert_eq!(parse_semver("0.2.3"), parse_semver("v0.2.3"));
+        assert_eq!(parse_semver("V0.2.3+build.7"), parse_semver("0.2.3"));
+        assert_eq!(
+            parse_semver("v0.2.3").map(|value| value.canonical()),
+            Some("0.2.3".to_string())
+        );
+        assert_eq!(
+            update_user_agent(),
+            format!("Vantage/{}", env!("CARGO_PKG_VERSION"))
+        );
+
+        assert_eq!(is_update_available("0.2.2", "0.2.3"), Ok(true));
+        assert_eq!(is_update_available("0.2.2", "v0.2.3"), Ok(true));
+        assert_eq!(is_update_available("v0.2.3", "0.2.3"), Ok(false));
+        assert_eq!(is_update_available("0.2.3", "0.2.2"), Ok(false));
+        assert_eq!(is_update_available("1.0.0", "0.9.9"), Ok(false));
+        assert_eq!(is_update_available("0.2.3", "0.2.4-beta.1"), Ok(true));
+        assert_eq!(
+            is_update_available("0.2.3-beta.1", "0.2.3-beta.2"),
+            Ok(true)
+        );
+        assert_eq!(is_update_available("0.2.3-beta.2", "0.2.3"), Ok(true));
+        assert_eq!(is_update_available("0.2.3-rc.1", "0.2.3-beta.9"), Ok(false));
+        assert_eq!(is_update_available("0.2.3-1", "0.2.3-alpha"), Ok(true));
+        assert!(is_update_available("0.2.3", "not-a-version").is_err());
+        assert!(is_update_available("bad", "0.2.4").is_err());
+
+        for invalid in [
+            "",
+            "v",
+            "0.2",
+            "0.2.3.4",
+            "01.2.3",
+            "0.2.x",
+            "0.2.3-",
+            "0.2.3+",
+            "0.2.3-01",
+            "0.2.3-alpha..1",
+            "0.2.3+build..1",
+        ] {
+            assert!(parse_semver(invalid).is_none(), "{invalid} must be invalid");
+        }
+    }
+
+    #[test]
+    fn release_url_validation_allows_only_vantage_https_links() {
+        assert_eq!(
+            validate_release_url("https://github.com/KNKDarK/Vantage/releases/tag/v0.5.1"),
+            Ok("https://github.com/KNKDarK/Vantage/releases/tag/v0.5.1".to_string())
+        );
+        for invalid in [
+            "",
+            "http://github.com/KNKDarK/Vantage/releases/tag/v0.5.1",
+            "https://evil.example/KNKDarK/Vantage/releases/tag/v0.5.1",
+            "https://github.com/KNKDarK/Vantage-evil/releases/tag/v0.5.1",
+            "https://github.com/KNKDarK/Vantage",
+            "https://github.com/KNKDarK/Other/releases/tag/v0.5.1",
+            "https://user:pass@github.com/KNKDarK/Vantage/releases/tag/v0.5.1",
+            "https://github.com:8443/KNKDarK/Vantage/releases/tag/v0.5.1",
+            "https://github.com/KNKDarK/Vantage/../Other/releases/tag/v0.5.1",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_release_url(invalid).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn update_payload_parser_handles_up_to_date_update_downgrade_and_errors() {
+        let up_to_date = parse_update_payload(
+            "0.5.0",
+            r#"{"tag_name":"v0.5.0","html_url":"https://github.com/KNKDarK/Vantage/releases/tag/v0.5.0","published_at":"2026-12-01T10:00:00Z"}"#,
+        );
+        assert_eq!(up_to_date.status, "upToDate");
+        assert_eq!(up_to_date.current_version, "0.5.0");
+
+        let available = parse_update_payload(
+            "0.5.0",
+            r#"{"tag_name":"v0.6.0","html_url":"https://github.com/KNKDarK/Vantage/releases/tag/v0.6.0","published_at":"2026-12-20T10:00:00Z"}"#,
+        );
+        assert_eq!(available.status, "updateAvailable");
+        assert_eq!(available.latest_version.as_deref(), Some("0.6.0"));
+        assert_eq!(
+            available.release_url.as_deref(),
+            Some("https://github.com/KNKDarK/Vantage/releases/tag/v0.6.0")
+        );
+        assert_eq!(available.release_date.as_deref(), Some("2026-12-20"));
+        assert_eq!(available.release_notes_url, available.release_url);
+
+        let downgrade = parse_update_payload(
+            "0.5.0",
+            r#"{"tag_name":"v0.4.9","html_url":"https://github.com/KNKDarK/Vantage/releases/tag/v0.4.9"}"#,
+        );
+        assert_eq!(downgrade.status, "upToDate");
+
+        let bad_url = parse_update_payload(
+            "0.5.0",
+            r#"{"tag_name":"v0.6.0","html_url":"https://evil.example/release"}"#,
+        );
+        assert_eq!(bad_url.status, "error");
+        assert!(bad_url.release_url.is_none());
+
+        assert_eq!(parse_update_payload("0.5.0", "not json").status, "error");
+        assert_eq!(
+            parse_update_payload(
+                "0.5.0",
+                r#"{"tag_name":"latest","html_url":"https://github.com/KNKDarK/Vantage/releases/tag/latest"}"#
+            )
+            .status,
+            "error"
+        );
     }
 
     #[test]

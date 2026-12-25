@@ -69,8 +69,30 @@ export const api = {
   syncTrayState: (running: boolean, label: string) =>
     invoke<void>("sync_tray_state", { running, label }),
 
-  updatePlatform: (platformId: string, status: string | null, nextAction: string | null, blocker: string | null = null) =>
-    invoke<Dashboard>("update_platform", { platformId, status, nextAction, blocker }),
+  updatePlatform: (
+    platformId: string,
+    status: string | null,
+    nextAction: string | null,
+    blocker: string | null = null,
+    rateCard: {
+      agreedRateCurrency?: string | null;
+      agreedRateAmount?: string | null;
+      agreedRateUnit?: string | null;
+      rateCardNotes?: string | null;
+    } = {}
+  ) =>
+    invoke<Dashboard>("update_platform", {
+      platformId,
+      status,
+      nextAction,
+      blocker,
+      rateCard: {
+        agreedRateCurrency: rateCard.agreedRateCurrency ?? null,
+        agreedRateAmount: rateCard.agreedRateAmount ?? null,
+        agreedRateUnit: rateCard.agreedRateUnit ?? null,
+        rateCardNotes: rateCard.rateCardNotes ?? null,
+      },
+    }),
 
   updateSchedule: (
     dayIdx: number,

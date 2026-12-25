@@ -42,6 +42,12 @@ struct PlatformRate {
     last_checked_at: Option<String>,
     next_action: Option<String>,
     blocker: Option<String>,
+    agreed_rate_currency: Option<String>,
+    agreed_rate_amount: Option<f64>,
+    agreed_rate_unit: Option<String>,
+    rate_card_notes: Option<String>,
+    /// Signed % variance vs the actual rate, matched to the agreed currency.
+    agreed_rate_variance_pct: Option<i64>,
     total_mins: i64,
     /// Exact integer minor units; display-only `totalUsd`/`totalInr` are derived from these.
     total_usd_cents: i64,
@@ -56,6 +62,15 @@ struct PlatformRate {
     inr_per_hr: f64,
     effective_inr_per_hr: f64,
     unbilled_mins: i64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RateCardUpdate {
+    agreed_rate_currency: Option<String>,
+    agreed_rate_amount: Option<String>,
+    agreed_rate_unit: Option<String>,
+    rate_card_notes: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -424,6 +439,70 @@ fn minor_units_per_hour(total_minor: i64, total_mins: i64) -> i64 {
     scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
+fn parse_rate_card_amount(raw: &str) -> Result<Option<f64>, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for ch in value.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch == '.' {
+            dots += 1;
+        } else {
+            return Err("Agreed rate amount must be a plain number.".into());
+        }
+    }
+    if digits == 0 || dots > 1 {
+        return Err("Agreed rate amount must be a plain number.".into());
+    }
+    let parsed: f64 = value
+        .parse()
+        .map_err(|_| "Agreed rate amount must be a plain number.".to_string())?;
+    if !parsed.is_finite() || parsed <= 0.0 || parsed > 1_000_000_000.0 {
+        return Err("Agreed rate amount must be greater than zero and below 1000000000.".into());
+    }
+    Ok(Some((parsed * 100.0).round() / 100.0))
+}
+
+/// Compares an agreed hourly rate with the actual rate in the same currency:
+/// EFF INR/hr for INR cards and paid USD/hr for USD cards. Task rates and
+/// missing actuals have no hourly comparison.
+fn rate_card_variance_pct(
+    currency: Option<&str>,
+    amount: Option<f64>,
+    unit: Option<&str>,
+    effective_inr_paise_per_hr: i64,
+    usd_cents_per_hr: i64,
+) -> Option<i64> {
+    let amount = amount?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return None;
+    }
+    if !unit.is_some_and(|value| value.trim().eq_ignore_ascii_case("hr")) {
+        return None;
+    }
+    let actual_minor = match currency?.trim().to_ascii_uppercase().as_str() {
+        "INR" => effective_inr_paise_per_hr,
+        "USD" => usd_cents_per_hr,
+        _ => return None,
+    };
+    if actual_minor <= 0 {
+        return None;
+    }
+    let agreed_minor = (amount * 100.0).round();
+    if !agreed_minor.is_finite() || agreed_minor <= 0.0 {
+        return None;
+    }
+    let pct = ((actual_minor as f64 - agreed_minor) / agreed_minor) * 100.0;
+    if !pct.is_finite() {
+        return None;
+    }
+    Some(pct.round() as i64)
+}
+
 fn map_platform(row: &Row) -> rusqlite::Result<PlatformRate> {
     let total_mins: i64 = row.get("total_mins")?;
     let total_usd_cents: i64 = row.get("total_usd_cents")?;
@@ -438,6 +517,11 @@ fn map_platform(row: &Row) -> rusqlite::Result<PlatformRate> {
         last_checked_at: row.get("last_checked_at")?,
         next_action: row.get("next_action")?,
         blocker: None, // attached from platforms below; the view deliberately omits it
+        agreed_rate_currency: None,
+        agreed_rate_amount: None,
+        agreed_rate_unit: None,
+        rate_card_notes: None,
+        agreed_rate_variance_pct: None,
         total_mins,
         total_usd_cents,
         total_inr_paise,
@@ -949,19 +1033,52 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
             platforms.push(row?);
         }
     }
-    // Attach blocker reasons from the platforms table (not in the view).
+    // Attach blocker and rate-card fields from the platforms table (not in the view).
     {
-        let mut stmt = conn.prepare("SELECT id, blocker FROM platforms")?;
-        let mut map: HashMap<String, Option<String>> = HashMap::new();
+        struct PlatformExtras {
+            blocker: Option<String>,
+            agreed_rate_currency: Option<String>,
+            agreed_rate_amount: Option<f64>,
+            agreed_rate_unit: Option<String>,
+            rate_card_notes: Option<String>,
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, blocker, agreed_rate_currency, agreed_rate_amount,
+                    agreed_rate_unit, rate_card_notes
+             FROM platforms",
+        )?;
+        let mut map: HashMap<String, PlatformExtras> = HashMap::new();
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                PlatformExtras {
+                    blocker: row.get(1)?,
+                    agreed_rate_currency: row.get(2)?,
+                    agreed_rate_amount: row.get(3)?,
+                    agreed_rate_unit: row.get(4)?,
+                    rate_card_notes: row.get(5)?,
+                },
+            ))
         })?;
         for row in rows {
-            let (id, b) = row?;
-            map.insert(id, b);
+            let (id, extra) = row?;
+            map.insert(id, extra);
         }
         for platform in &mut platforms {
-            platform.blocker = map.get(&platform.platform_id).cloned().flatten();
+            if let Some(extra) = map.get(&platform.platform_id) {
+                platform.blocker = extra.blocker.clone();
+                platform.agreed_rate_currency = extra.agreed_rate_currency.clone();
+                platform.agreed_rate_amount = extra.agreed_rate_amount;
+                platform.agreed_rate_unit = extra.agreed_rate_unit.clone();
+                platform.rate_card_notes = extra.rate_card_notes.clone();
+                platform.agreed_rate_variance_pct = rate_card_variance_pct(
+                    extra.agreed_rate_currency.as_deref(),
+                    extra.agreed_rate_amount,
+                    extra.agreed_rate_unit.as_deref(),
+                    platform.effective_inr_paise_per_hr,
+                    platform.usd_cents_per_hr,
+                );
+            }
         }
     }
 
@@ -1487,6 +1604,7 @@ fn update_platform(
     status: Option<String>,
     next_action: Option<String>,
     blocker: Option<String>,
+    rate_card: Option<RateCardUpdate>,
 ) -> Result<Dashboard, String> {
     let pid = platform_id.trim().to_lowercase();
     let status = status
@@ -1494,6 +1612,51 @@ fn update_platform(
         .filter(|value| !value.is_empty());
     let next_action = next_action.map(|value| value.trim().to_string());
     let blocker = blocker.map(|value| value.trim().to_string());
+    let RateCardUpdate {
+        agreed_rate_currency,
+        agreed_rate_amount,
+        agreed_rate_unit,
+        rate_card_notes,
+    } = rate_card.unwrap_or_default();
+
+    // None leaves a field unchanged; an empty string clears it to NULL.
+    let (currency_set, currency_value) = match agreed_rate_currency {
+        None => (false, None),
+        Some(raw) => {
+            let value = raw.trim().to_uppercase();
+            if value.is_empty() {
+                (true, None)
+            } else if value == "USD" || value == "INR" {
+                (true, Some(value))
+            } else {
+                return Err("Agreed rate currency must be USD or INR.".into());
+            }
+        }
+    };
+    let (amount_set, amount_value) = match agreed_rate_amount {
+        None => (false, None),
+        Some(raw) => (true, parse_rate_card_amount(&raw)?),
+    };
+    let (unit_set, unit_value) = match agreed_rate_unit {
+        None => (false, None),
+        Some(raw) => {
+            let value = raw.trim().to_lowercase();
+            if value.is_empty() {
+                (true, None)
+            } else if value == "hr" || value == "task" {
+                (true, Some(value))
+            } else {
+                return Err("Agreed rate unit must be hr or task.".into());
+            }
+        }
+    };
+    let (notes_set, notes_value) = match rate_card_notes {
+        None => (false, None),
+        Some(raw) => {
+            let value = raw.trim().to_string();
+            (true, if value.is_empty() { None } else { Some(value) })
+        }
+    };
 
     with_conn(|conn| {
         conn.execute(
@@ -1502,11 +1665,28 @@ fn update_platform(
                  SET status = COALESCE(?2, status),
                      next_action = COALESCE(?3, next_action),
                      blocker = COALESCE(?4, blocker),
+                     agreed_rate_currency = CASE WHEN ?5 = 1 THEN ?6 ELSE agreed_rate_currency END,
+                     agreed_rate_amount = CASE WHEN ?7 = 1 THEN ?8 ELSE agreed_rate_amount END,
+                     agreed_rate_unit = CASE WHEN ?9 = 1 THEN ?10 ELSE agreed_rate_unit END,
+                     rate_card_notes = CASE WHEN ?11 = 1 THEN ?12 ELSE rate_card_notes END,
                      last_checked_at = {}
                  WHERE id = ?1",
                 now_sql()
             ),
-            params![pid, status, next_action, blocker],
+            params![
+                pid,
+                status,
+                next_action,
+                blocker,
+                currency_set as i64,
+                currency_value,
+                amount_set as i64,
+                amount_value,
+                unit_set as i64,
+                unit_value,
+                notes_set as i64,
+                notes_value,
+            ],
         )?;
         load_dashboard(conn)
     })
@@ -7180,6 +7360,7 @@ mod tests {
             Some("active".into()),
             Some("Ship the batch".into()),
             Some("waiting on review".into()),
+            None,
         )
         .expect("update platform");
         assert_eq!(
@@ -7252,6 +7433,199 @@ mod tests {
         assert_eq!(workspace.energy_matrix.get("dev"), Some(&100));
         assert_eq!(workspace.sites[0].target_rate_minor, 4250);
         drop(guard);
+    }
+
+    fn rate_update(
+        currency: Option<&str>,
+        amount: Option<&str>,
+        unit: Option<&str>,
+        notes: Option<&str>,
+    ) -> Option<RateCardUpdate> {
+        Some(RateCardUpdate {
+            agreed_rate_currency: currency.map(str::to_string),
+            agreed_rate_amount: amount.map(str::to_string),
+            agreed_rate_unit: unit.map(str::to_string),
+            rate_card_notes: notes.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn rate_card_variance_pct_compares_like_for_like() {
+        assert_eq!(
+            rate_card_variance_pct(Some("INR"), Some(1000.0), Some("hr"), 80000, 0),
+            Some(-20)
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("USD"), Some(10.0), Some("hr"), 0, 1250),
+            Some(25)
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("INR"), Some(1000.0), Some("hr"), 100000, 0),
+            Some(0)
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("INR"), Some(1000.0), Some("task"), 80000, 0),
+            None
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("USD"), Some(10.0), Some("hr"), 80000, 0),
+            None
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("EUR"), Some(1000.0), Some("hr"), 80000, 0),
+            None
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("INR"), Some(0.0), Some("hr"), 80000, 0),
+            None
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("INR"), Some(f64::NAN), Some("hr"), 80000, 0),
+            None
+        );
+        assert_eq!(
+            rate_card_variance_pct(Some("INR"), Some(1000.0), Some("hr"), 0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn platform_rate_card_update_clears_and_validates_fields() {
+        let (_guard, _dir) = shared_data_dir();
+        let onboarded = {
+            let ready = ensure_ready().expect("ready");
+            let conn = open_database(ready).expect("open");
+            let onboarded: bool = conn
+                .query_row(
+                    "SELECT onboarded_at IS NOT NULL FROM workspace_profile WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .expect("workspace state")
+                .unwrap_or(false);
+            if onboarded {
+                conn.execute(
+                    "INSERT OR IGNORE INTO workspace_sites
+                        (id, name, url, category, role, board, custom)
+                     VALUES ('ratecard', 'Ratecard', 'https://example.com', 'dev', 'work', 1, 1)",
+                    [],
+                )
+                .expect("workspace site");
+            }
+            onboarded
+        };
+        let _ = log_work("ratecard".into(), 60, false, None).expect("log work");
+        let _ = record_payout(
+            "ratecard".into(),
+            "10.00".into(),
+            None,
+            None,
+            None,
+            None,
+            Some("800.00".into()),
+        )
+        .expect("record payout");
+
+        let updated = update_platform(
+            "ratecard".into(),
+            None,
+            None,
+            None,
+            rate_update(
+                Some("inr"),
+                Some("1000"),
+                Some("HR"),
+                Some("  Net 15 days  "),
+            ),
+        )
+        .expect("update rate card");
+        let row = updated
+            .platforms
+            .iter()
+            .find(|platform| platform.platform_id == "ratecard")
+            .expect("ratecard row");
+        assert_eq!(row.agreed_rate_currency.as_deref(), Some("INR"));
+        assert_eq!(row.agreed_rate_amount, Some(1000.0));
+        assert_eq!(row.agreed_rate_unit.as_deref(), Some("hr"));
+        assert_eq!(row.rate_card_notes.as_deref(), Some("Net 15 days"));
+        assert_eq!(row.effective_inr_paise_per_hr, 80000);
+        assert_eq!(row.agreed_rate_variance_pct, Some(-20));
+
+        let usd = update_platform(
+            "ratecard".into(),
+            None,
+            None,
+            None,
+            rate_update(Some("USD"), Some("8.00"), Some("hr"), Some("")),
+        )
+        .expect("update usd rate card");
+        let row = usd
+            .platforms
+            .iter()
+            .find(|platform| platform.platform_id == "ratecard")
+            .expect("ratecard row");
+        assert_eq!(row.agreed_rate_currency.as_deref(), Some("USD"));
+        assert_eq!(row.agreed_rate_amount, Some(8.0));
+        assert_eq!(row.rate_card_notes, None);
+        assert_eq!(row.usd_cents_per_hr, 1000);
+        assert_eq!(row.agreed_rate_variance_pct, Some(25));
+
+        for (currency, amount, unit) in [
+            (Some("EUR"), Some("10"), Some("hr")),
+            (Some("USD"), Some("10"), Some("day")),
+            (Some("USD"), Some("0"), Some("hr")),
+            (Some("USD"), Some("-5"), Some("hr")),
+            (Some("USD"), Some("1e3"), Some("hr")),
+            (Some("USD"), Some("NaN"), Some("hr")),
+        ] {
+            let result = update_platform(
+                "ratecard".into(),
+                None,
+                None,
+                None,
+                rate_update(currency, amount, unit, None),
+            );
+            assert!(result.is_err(), "invalid rate card must be rejected");
+        }
+
+        let cleared = update_platform(
+            "ratecard".into(),
+            None,
+            None,
+            None,
+            rate_update(Some(""), Some(""), Some(""), Some("")),
+        )
+        .expect("clear rate card");
+        let row = cleared
+            .platforms
+            .iter()
+            .find(|platform| platform.platform_id == "ratecard")
+            .expect("ratecard row");
+        assert_eq!(row.agreed_rate_currency, None);
+        assert_eq!(row.agreed_rate_amount, None);
+        assert_eq!(row.agreed_rate_unit, None);
+        assert_eq!(row.rate_card_notes, None);
+        assert_eq!(row.agreed_rate_variance_pct, None);
+        assert_eq!(row.status, "active");
+
+        let ready = ensure_ready().expect("ready");
+        let conn = open_database(ready).expect("open");
+        conn.execute("DELETE FROM notes WHERE platform_id = 'ratecard'", [])
+            .expect("cleanup notes");
+        conn.execute("DELETE FROM payouts WHERE platform_id = 'ratecard'", [])
+            .expect("cleanup payouts");
+        conn.execute(
+            "DELETE FROM work_sessions WHERE platform_id = 'ratecard'",
+            [],
+        )
+        .expect("cleanup sessions");
+        conn.execute("DELETE FROM platforms WHERE id = 'ratecard'", [])
+            .expect("cleanup platform");
+        if onboarded {
+            conn.execute("DELETE FROM workspace_sites WHERE id = 'ratecard'", [])
+                .expect("cleanup site");
+        }
     }
 
     #[test]

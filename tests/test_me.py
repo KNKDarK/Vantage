@@ -123,6 +123,71 @@ class CliDataValidationTests(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(target, 15)
 
+    def test_rate_card_update_round_trip_and_validation(self):
+        me.cmd_rate(
+            self.conn,
+            argparse.Namespace(
+                platform="Outlier",
+                currency="inr",
+                amount="1500.50",
+                unit="HR",
+                notes="  Net 15 days  ",
+            ),
+        )
+        row = self.conn.execute(
+            "SELECT agreed_rate_currency, agreed_rate_amount, agreed_rate_unit, rate_card_notes "
+            "FROM platforms WHERE id = 'outlier'"
+        ).fetchone()
+        self.assertEqual(row["agreed_rate_currency"], "INR")
+        self.assertEqual(row["agreed_rate_amount"], 1500.5)
+        self.assertEqual(row["agreed_rate_unit"], "hr")
+        self.assertEqual(row["rate_card_notes"], "Net 15 days")
+        self.assertEqual(me.format_rate_card("INR", 1500.5, "hr"), "Rs.1500.50/hr")
+        self.assertEqual(me.rate_card_variance_pct("INR", 1500.5, "hr", 120000, 0), -20)
+        self.assertEqual(me.rate_card_variance_pct("USD", 10, "hr", 0, 1250), 25)
+        self.assertIsNone(me.rate_card_variance_pct("INR", 1500.5, "task", 120000, 0))
+        self.assertIsNone(me.rate_card_variance_pct("USD", 10, "hr", 80000, 0))
+
+        for bad_args in (
+            argparse.Namespace(
+                platform="outlier", currency="EUR", amount=None, unit=None, notes=None
+            ),
+            argparse.Namespace(
+                platform="outlier", currency=None, amount="0", unit=None, notes=None
+            ),
+            argparse.Namespace(
+                platform="outlier", currency=None, amount="1e3", unit=None, notes=None
+            ),
+            argparse.Namespace(
+                platform="outlier", currency=None, amount=None, unit="day", notes=None
+            ),
+            argparse.Namespace(
+                platform="outlier", currency=None, amount=None, unit=None, notes=None
+            ),
+        ):
+            with self.assertRaises(SystemExit):
+                me.cmd_rate(self.conn, bad_args)
+        still = self.conn.execute(
+            "SELECT agreed_rate_currency, agreed_rate_amount, agreed_rate_unit, rate_card_notes "
+            "FROM platforms WHERE id = 'outlier'"
+        ).fetchone()
+        self.assertEqual(still["agreed_rate_amount"], 1500.5)
+        self.assertEqual(still["agreed_rate_currency"], "INR")
+
+        me.cmd_rate(
+            self.conn,
+            argparse.Namespace(platform="outlier", currency="", amount="", unit="", notes=""),
+        )
+        cleared = self.conn.execute(
+            "SELECT agreed_rate_currency, agreed_rate_amount, agreed_rate_unit, rate_card_notes "
+            "FROM platforms WHERE id = 'outlier'"
+        ).fetchone()
+        self.assertIsNone(cleared["agreed_rate_currency"])
+        self.assertIsNone(cleared["agreed_rate_amount"])
+        self.assertIsNone(cleared["agreed_rate_unit"])
+        self.assertIsNone(cleared["rate_card_notes"])
+        self.assertEqual(me.format_rate_card(None, None, None), "—")
+
 
 class MigrationTests(unittest.TestCase):
     def test_in_memory_schema_is_versioned_and_idempotent(self):
@@ -158,6 +223,38 @@ class MigrationTests(unittest.TestCase):
                 )
             finally:
                 conn.close()
+
+    def test_rate_card_migration_adds_nullable_columns_and_keeps_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "me"
+            legacy_fixture(legacy / "me.db", with_blocker=True)
+            with data_env(root, legacy):
+                conn = me.get_db()
+                try:
+                    self.assertEqual(me.schema_version(conn), me.latest_schema_version())
+                    columns = {
+                        row[1] for row in conn.execute("PRAGMA table_info(platforms)")
+                    }
+                    for column in (
+                        "agreed_rate_currency",
+                        "agreed_rate_amount",
+                        "agreed_rate_unit",
+                        "rate_card_notes",
+                    ):
+                        self.assertIn(column, columns)
+                    row = conn.execute(
+                        "SELECT id, next_action, agreed_rate_currency, agreed_rate_amount, "
+                        "agreed_rate_unit, rate_card_notes FROM platforms WHERE id = 'outlier'"
+                    ).fetchone()
+                    self.assertEqual(row["id"], "outlier")
+                    self.assertIsNone(row["next_action"])
+                    self.assertIsNone(row["agreed_rate_currency"])
+                    self.assertIsNone(row["agreed_rate_amount"])
+                    self.assertIsNone(row["agreed_rate_unit"])
+                    self.assertIsNone(row["rate_card_notes"])
+                finally:
+                    conn.close()
 
     def test_migration_files_are_ordered_and_named(self):
         files = me.migration_files()

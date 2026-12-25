@@ -1106,10 +1106,65 @@ def toggle_hosts(mode: str) -> None:
             subprocess.run(["sudo", helper, mode], check=False)
 
 
+def format_rate_card(currency, amount, unit) -> str:
+    """Formats an agreed rate-card value for CLI listings."""
+    curr = (currency or "").strip().upper()
+    normalized_unit = (unit or "").strip().lower()
+    if curr not in {"USD", "INR"} or normalized_unit not in {"hr", "task"} or amount is None:
+        return "—"
+    try:
+        value = float(amount)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(value) or value <= 0:
+        return "—"
+    minor = int(round(value * 100))
+    symbol = "$" if curr == "USD" else "Rs."
+    return f"{symbol}{format_minor_units(minor)}/{normalized_unit}"
+
+
+def rate_card_variance_pct(
+    currency, amount, unit, effective_inr_paise_per_hr: int, usd_cents_per_hr: int
+) -> int | None:
+    """Signed % variance vs the actual rate in the same currency.
+
+    INR cards compare with effective INR/hr; USD cards compare with paid
+    USD/hr. Task rates and missing actuals have no hourly comparison.
+    """
+    if amount is None:
+        return None
+    try:
+        value = float(amount)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    if (unit or "").strip().lower() != "hr":
+        return None
+    curr = (currency or "").strip().upper()
+    if curr == "INR":
+        actual_minor = effective_inr_paise_per_hr
+    elif curr == "USD":
+        actual_minor = usd_cents_per_hr
+    else:
+        return None
+    if actual_minor <= 0:
+        return None
+    agreed_minor = int(round(value * 100))
+    if agreed_minor <= 0:
+        return None
+    return int(round((actual_minor - agreed_minor) / agreed_minor * 100))
+
+
 def cmd_status(conn: sqlite3.Connection, _args: argparse.Namespace) -> None:
-    rows = conn.execute("SELECT * FROM platform_rates ORDER BY platform_id").fetchall()
+    rows = conn.execute(
+        "SELECT pr.*, p.agreed_rate_currency, p.agreed_rate_amount, "
+        "p.agreed_rate_unit, p.rate_card_notes "
+        "FROM platform_rates pr LEFT JOIN platforms p ON p.id = pr.platform_id "
+        "ORDER BY pr.platform_id"
+    ).fetchall()
     print("\n=== PLATFORM BOARD & EARNINGS LEDGER ===")
-    header = f"{'PLATFORM':<15} {'STATUS':<11} {'LAST CHECK':<17} {'UNBILLED':<9} {'USD/HR':<8} {'INR/HR':<9} {'EFF/HR':<9} NEXT ACTION"
+    header = f"{'PLATFORM':<15} {'STATUS':<11} {'LAST CHECK':<17} {'UNBILLED':<9} {'USD/HR':<8} {'INR/HR':<9} {'EFF/HR':<9} {'AGREED':<22} NEXT ACTION"
     print(header)
     print("-" * len(header))
     tot_usd = 0
@@ -1120,11 +1175,25 @@ def cmd_status(conn: sqlite3.Connection, _args: argparse.Namespace) -> None:
         chk = (r["last_checked_at"] or "never")[:16]
         unb = f"{r['unbilled_mins']}m"
         act = (r["next_action"] or "")[:36]
+        agreed = format_rate_card(
+            r["agreed_rate_currency"], r["agreed_rate_amount"], r["agreed_rate_unit"]
+        )
+        variance = rate_card_variance_pct(
+            r["agreed_rate_currency"],
+            r["agreed_rate_amount"],
+            r["agreed_rate_unit"],
+            r["effective_inr_paise_per_hr"],
+            r["usd_cents_per_hr"],
+        )
+        if variance is not None:
+            agreed = f"{agreed} ({variance:+d}%)"
         print(
             f"{r['platform_id']:<15} {r['status']:<11} {chk:<17} {unb:<9} "
             f"${format_minor_units(r['usd_cents_per_hr']):<7} Rs.{format_minor_units(r['inr_paise_per_hr']):<6} "
-            f"Rs.{format_minor_units(r['effective_inr_paise_per_hr']):<7} {act}"
+            f"Rs.{format_minor_units(r['effective_inr_paise_per_hr']):<7} {agreed:<22} {act}"
         )
+        if r["rate_card_notes"]:
+            print(f"    notes: {r['rate_card_notes']}")
     print(f"\nTotal Settled: ${format_minor_units(tot_usd)} | Rs.{format_minor_units(tot_inr)}")
 
     t_rows = conn.execute(
@@ -1160,6 +1229,83 @@ def cmd_set(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
         )
     conn.commit()
     print(f"Updated {pid} -> status={args.status}")
+
+
+def cmd_rate(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    pid = args.platform.strip().lower()
+    if not pid:
+        print("Platform name cannot be empty.", file=sys.stderr)
+        sys.exit(1)
+    updates: list[str] = []
+    values: list[object] = []
+    if args.currency is not None:
+        currency = args.currency.strip().upper()
+        if currency == "":
+            updates.append("agreed_rate_currency = NULL")
+        elif currency in {"USD", "INR"}:
+            updates.append("agreed_rate_currency = ?")
+            values.append(currency)
+        else:
+            print("Agreed rate currency must be USD or INR.", file=sys.stderr)
+            sys.exit(1)
+    if args.amount is not None:
+        raw_amount = args.amount.strip()
+        if raw_amount == "":
+            updates.append("agreed_rate_amount = NULL")
+        elif not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", raw_amount):
+            print(
+                "Agreed rate amount must be a plain positive amount with up to 2 decimals.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        else:
+            amount = float(raw_amount)
+            if not math.isfinite(amount) or amount <= 0 or amount > 1_000_000_000:
+                print(
+                    "Agreed rate amount must be greater than zero and below 1000000000.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            updates.append("agreed_rate_amount = ?")
+            values.append(round(amount, 2))
+    if args.unit is not None:
+        unit = args.unit.strip().lower()
+        if unit == "":
+            updates.append("agreed_rate_unit = NULL")
+        elif unit in {"hr", "task"}:
+            updates.append("agreed_rate_unit = ?")
+            values.append(unit)
+        else:
+            print("Agreed rate unit must be hr or task.", file=sys.stderr)
+            sys.exit(1)
+    if args.notes is not None:
+        notes = args.notes.strip()
+        if notes == "":
+            updates.append("rate_card_notes = NULL")
+        else:
+            updates.append("rate_card_notes = ?")
+            values.append(notes)
+    if not updates:
+        print(
+            "Nothing to update. Pass --currency, --amount, --unit or --notes.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    conn.execute(
+        "INSERT OR IGNORE INTO platforms (id, status) VALUES (?, 'pending')", (pid,)
+    )
+    values.append(pid)
+    conn.execute(f"UPDATE platforms SET {', '.join(updates)} WHERE id = ?", values)
+    conn.commit()
+    row = conn.execute(
+        "SELECT agreed_rate_currency, agreed_rate_amount, agreed_rate_unit, rate_card_notes "
+        "FROM platforms WHERE id = ?",
+        (pid,),
+    ).fetchone()
+    label = format_rate_card(
+        row["agreed_rate_currency"], row["agreed_rate_amount"], row["agreed_rate_unit"]
+    )
+    print(f"Updated rate card for {pid}: {label}")
 
 
 def cmd_done(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
@@ -2709,6 +2855,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_set.add_argument("status")
     sp_set.add_argument("next_action", nargs="?")
 
+    sp_rate = sub.add_parser("rate", help="Set or clear a platform's agreed rate card")
+    sp_rate.add_argument("platform")
+    sp_rate.add_argument("--currency", default=None)
+    sp_rate.add_argument("--amount", default=None)
+    sp_rate.add_argument("--unit", default=None)
+    sp_rate.add_argument("--notes", default=None)
+
     sp_done = sub.add_parser("done", help="Log completed work minutes and auto-note")
     sp_done.add_argument("platform")
     sp_done.add_argument("mins", type=int)
@@ -2809,6 +2962,7 @@ def main() -> None:
         "status": cmd_status,
         "paths": cmd_paths,
         "set": cmd_set,
+        "rate": cmd_rate,
         "done": cmd_done,
         "log": cmd_log,
         "paid": cmd_paid,

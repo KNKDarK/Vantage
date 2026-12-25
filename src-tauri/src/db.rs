@@ -190,6 +190,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0010_fx_fee_snapshots_effhrate",
         sql: include_str!("../../migrations/0010_fx_fee_snapshots_effhrate.sql"),
     },
+    Migration {
+        version: 11,
+        name: "0011_platform_rate_card",
+        sql: include_str!("../../migrations/0011_platform_rate_card.sql"),
+    },
 ];
 
 /// Tables that identify a database as the legacy personal Vantage schema.
@@ -2421,6 +2426,79 @@ mod tests {
     }
 
     #[test]
+    fn rate_card_migration_preserves_existing_platforms() {
+        let dir = unique_temp_dir("rate-card-migration");
+        let path = dir.join(DB_FILE);
+        {
+            let conn = open(&path).unwrap();
+            conn.execute_batch(HISTORY_DDL).unwrap();
+            for migration in MIGRATIONS.iter().take_while(|m| m.version <= 10) {
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at)
+                     VALUES (?1, ?2, datetime('now'))",
+                    params![migration.version, migration.name],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO platforms (id, status, next_action) VALUES ('outlier', 'active', 'Ship it')",
+                [],
+            )
+            .unwrap();
+            assert_eq!(schema_version(&conn).unwrap(), 10);
+            assert!(!has_column(&conn, "platforms", "rate_card_notes").unwrap());
+        }
+
+        let report = initialize(&path).expect("upgrade to the rate-card migration");
+        assert_eq!(report.schema_version, latest_version());
+        let conn = open(&path).unwrap();
+        for column in [
+            "agreed_rate_currency",
+            "agreed_rate_amount",
+            "agreed_rate_unit",
+            "rate_card_notes",
+        ] {
+            assert!(
+                has_column(&conn, "platforms", column).unwrap(),
+                "missing {column}"
+            );
+        }
+        let row: (
+            String,
+            String,
+            Option<String>,
+            Option<f64>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT id, next_action, agreed_rate_currency, agreed_rate_amount,
+                        agreed_rate_unit, rate_card_notes
+                 FROM platforms WHERE id = 'outlier'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "outlier");
+        assert_eq!(row.1, "Ship it");
+        assert_eq!(row.2, None);
+        assert_eq!(row.3, None);
+        assert_eq!(row.4, None);
+        assert_eq!(row.5, None);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM platforms"), 1);
+    }
+
+    #[test]
     fn legacy_database_with_blocker_is_baselined_at_version_two() {
         let old_dir = unique_temp_dir("legacy-blocker");
         let new_dir = old_dir.join("Vantage");
@@ -3088,7 +3166,7 @@ mod tests {
             migrate(&conn).expect("migrate to minor units"),
             latest_version()
         );
-        assert_eq!(schema_version(&conn).unwrap(), 10);
+        assert_eq!(schema_version(&conn).unwrap(), latest_version());
 
         let amounts: Vec<Option<i64>> = conn
             .prepare("SELECT amount_usd_cents FROM payouts ORDER BY id")

@@ -10,6 +10,12 @@ export type PlatformRate = {
   lastCheckedAt: string | null;
   nextAction: string | null;
   blocker: string | null;
+  agreedRateCurrency: "USD" | "INR" | null;
+  agreedRateAmount: number | null;
+  agreedRateUnit: "hr" | "task" | null;
+  rateCardNotes: string | null;
+  /** Signed % variance vs actual rate, computed by the Rust backend. */
+  agreedRateVariancePct: number | null;
   totalMins: number;
   /** Exact integer minor units (USD cents / INR paise) from the Rust IPC. */
   totalUsdCents: number;

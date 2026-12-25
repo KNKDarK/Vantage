@@ -129,6 +129,29 @@ struct WeekBucket {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct MonthlyGoal {
+    month: String,
+    currency: String,
+    target: f64,
+    earned: f64,
+    percentage: f64,
+    remaining: f64,
+    goal_streak: i64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct RecurringBill {
+    id: i64,
+    name: String,
+    amount: f64,
+    currency: String,
+    due_day: Option<i64>,
+    active: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Dashboard {
     today: String,
     pipeline: Vec<PipelineRow>,
@@ -140,6 +163,8 @@ struct Dashboard {
     today_idx: i64,
     week: Vec<WeekBucket>,
     weekly_target_hours: Option<f64>,
+    monthly_goal: MonthlyGoal,
+    recurring_bills: Vec<RecurringBill>,
 }
 
 #[derive(Serialize)]
@@ -1000,6 +1025,215 @@ fn workspace_selected_site_ids(
     Ok(Some(rows.filter_map(|r| r.ok()).collect()))
 }
 
+// ---------------------------------------------------------------------------
+// Monthly earnings goals and recurring bills
+// ---------------------------------------------------------------------------
+
+fn normalize_goal_currency(raw: &str) -> Result<String, String> {
+    let value = raw.trim().to_uppercase();
+    if value == "USD" || value == "INR" {
+        Ok(value)
+    } else {
+        Err("Currency must be USD or INR.".into())
+    }
+}
+
+fn valid_month(month: &str) -> bool {
+    let bytes = month.as_bytes();
+    if bytes.len() != 7 || bytes[4] != b'-' {
+        return false;
+    }
+    if !bytes[..4].iter().all(u8::is_ascii_digit) || !bytes[5..].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let Ok(year) = month[..4].parse::<i32>() else {
+        return false;
+    };
+    let Ok(month_number) = month[5..].parse::<i32>() else {
+        return false;
+    };
+    (1900..=9999).contains(&year) && (1..=12).contains(&month_number)
+}
+
+fn resolve_month(raw: Option<&str>, today: &str) -> Result<String, String> {
+    let value = raw.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        let current = today.get(..7).unwrap_or(today);
+        if valid_month(current) {
+            return Ok(current.to_string());
+        }
+        return Err("Could not resolve the current month.".into());
+    }
+    if valid_month(value) {
+        Ok(value.to_string())
+    } else {
+        Err("Month must look like YYYY-MM.".into())
+    }
+}
+
+fn previous_month(month: &str) -> Option<String> {
+    if !valid_month(month) {
+        return None;
+    }
+    let year: i32 = month[..4].parse().ok()?;
+    let month_number: i32 = month[5..].parse().ok()?;
+    let (prev_year, prev_month) = if month_number == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month_number - 1)
+    };
+    if prev_year < 1900 {
+        return None;
+    }
+    Some(format!("{prev_year:04}-{prev_month:02}"))
+}
+
+/// Returns (percentage, remaining). A zero target never divides by zero.
+fn goal_math(target: f64, earned: f64) -> (f64, f64) {
+    let target = if target.is_finite() && target > 0.0 {
+        target
+    } else {
+        0.0
+    };
+    let earned = if earned.is_finite() && earned > 0.0 {
+        earned
+    } else {
+        0.0
+    };
+    if target <= 0.0 {
+        return (0.0, 0.0);
+    }
+    ((earned / target) * 100.0, (target - earned).max(0.0))
+}
+
+fn default_currency(conn: &Connection) -> rusqlite::Result<String> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT currency FROM user_preferences WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .filter(|value| value == "INR" || value == "USD")
+        .unwrap_or_else(|| "USD".to_string()))
+}
+
+/// Earned settled payouts in `month` (YYYY-MM) for the requested currency.
+fn month_earned(conn: &Connection, month: &str, currency: &str) -> rusqlite::Result<f64> {
+    let minor: i64 = if currency == "INR" {
+        conn.query_row(
+            "SELECT COALESCE(SUM(COALESCE(settled_inr_paise, net_inr, 0)), 0)
+             FROM payouts WHERE substr(paid_at, 1, 7) = ?1",
+            params![month],
+            |row| row.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT COALESCE(SUM(amount_usd_cents), 0)
+             FROM payouts WHERE substr(paid_at, 1, 7) = ?1",
+            params![month],
+            |row| row.get(0),
+        )?
+    };
+    Ok(minor as f64 / 100.0)
+}
+
+fn goal_streak(conn: &Connection, month: &str) -> rusqlite::Result<i64> {
+    let mut streak = 0_i64;
+    let mut cursor = Some(month.to_string());
+    while let Some(current) = cursor {
+        let row: Option<(f64, String)> = conn
+            .query_row(
+                "SELECT target_amount, currency FROM earnings_goals WHERE month = ?1",
+                params![current],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((target, currency)) = row else {
+            break;
+        };
+        if !target.is_finite() || target <= 0.0 {
+            break;
+        }
+        let currency = match currency.as_str() {
+            "INR" => "INR",
+            "USD" => "USD",
+            _ => break,
+        };
+        if month_earned(conn, &current, currency)? < target {
+            break;
+        }
+        streak += 1;
+        if streak >= 120 {
+            break;
+        }
+        cursor = previous_month(&current);
+    }
+    Ok(streak)
+}
+
+fn load_monthly_goal(conn: &Connection, month: &str) -> rusqlite::Result<MonthlyGoal> {
+    let row: Option<(f64, String)> = conn
+        .query_row(
+            "SELECT target_amount, currency FROM earnings_goals WHERE month = ?1",
+            params![month],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (target, currency) = match row {
+        Some((target, currency)) if currency == "INR" || currency == "USD" => (
+            if target.is_finite() && target > 0.0 {
+                target
+            } else {
+                0.0
+            },
+            currency,
+        ),
+        Some(_) => (0.0, default_currency(conn)?),
+        None => (0.0, default_currency(conn)?),
+    };
+    let earned = month_earned(conn, month, &currency)?;
+    let (percentage, remaining) = goal_math(target, earned);
+    let goal_streak = goal_streak(conn, month)?;
+    Ok(MonthlyGoal {
+        month: month.to_string(),
+        currency,
+        target,
+        earned,
+        percentage,
+        remaining,
+        goal_streak,
+    })
+}
+
+fn load_recurring_bills(conn: &Connection) -> rusqlite::Result<Vec<RecurringBill>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, amount, currency, due_day, active
+         FROM recurring_bills
+         ORDER BY active DESC, COALESCE(due_day, 32), id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(RecurringBill {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            amount: row.get(2)?,
+            currency: row.get(3)?,
+            due_day: row.get(4)?,
+            active: row.get::<_, i64>(5)? != 0,
+        })
+    })?;
+    rows.collect()
+}
+
+fn bill_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recurring_bills WHERE id = ?1)",
+        params![id],
+        |row| row.get(0),
+    )
+}
+
 fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
     let today = today(conn)?;
     let schedule = load_schedule(conn)?;
@@ -1012,6 +1246,9 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
             |row| row.get::<_, f64>(0),
         )
         .optional()?;
+    let current_month = today.get(..7).unwrap_or(today.as_str()).to_string();
+    let monthly_goal = load_monthly_goal(conn, &current_month)?;
+    let recurring_bills = load_recurring_bills(conn)?;
 
     let mut platforms = Vec::new();
     {
@@ -1214,6 +1451,8 @@ fn load_dashboard(conn: &Connection) -> rusqlite::Result<Dashboard> {
         today_idx,
         week,
         weekly_target_hours,
+        monthly_goal,
+        recurring_bills,
     })
 }
 
@@ -1298,6 +1537,112 @@ fn search_like(
 #[tauri::command]
 fn get_dashboard() -> Result<Dashboard, String> {
     with_conn(load_dashboard)
+}
+
+#[tauri::command]
+fn get_monthly_goal(month: Option<String>) -> Result<MonthlyGoal, String> {
+    let ready = ensure_ready()?;
+    let conn = open_database(ready)?;
+    let today = today(&conn).map_err(|e| e.to_string())?;
+    let month = resolve_month(month.as_deref(), &today)?;
+    load_monthly_goal(&conn, &month).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_monthly_goal(
+    month: Option<String>,
+    target: String,
+    currency: String,
+) -> Result<Dashboard, String> {
+    let target_minor = parse_minor_units(&target)?;
+    let currency = normalize_goal_currency(&currency)?;
+    let target_amount = target_minor as f64 / 100.0;
+    let ready = ensure_ready()?;
+    let conn = open_database(ready)?;
+    let today = today(&conn).map_err(|e| e.to_string())?;
+    let month = resolve_month(month.as_deref(), &today)?;
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute(
+            "INSERT INTO earnings_goals (month, target_amount, currency, updated_at)
+             VALUES (?1, ?2, ?3, datetime('now'))
+             ON CONFLICT(month) DO UPDATE SET
+                 target_amount = excluded.target_amount,
+                 currency = excluded.currency,
+                 updated_at = excluded.updated_at",
+            params![month, target_amount, currency],
+        )?;
+        load_dashboard(tx)
+    })
+}
+
+#[tauri::command]
+fn list_recurring_bills() -> Result<Vec<RecurringBill>, String> {
+    with_conn(load_recurring_bills)
+}
+
+#[tauri::command]
+fn add_recurring_bill(
+    name: String,
+    amount: String,
+    currency: String,
+    due_day: Option<i64>,
+) -> Result<Dashboard, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("Bill name is required.".into());
+    }
+    let amount_minor = parse_minor_units(&amount)?;
+    if amount_minor <= 0 {
+        return Err("Bill amount must be greater than zero.".into());
+    }
+    let currency = normalize_goal_currency(&currency)?;
+    if let Some(day) = due_day {
+        if !(1..=31).contains(&day) {
+            return Err("Due day must be between 1 and 31.".into());
+        }
+    }
+    let amount_value = amount_minor as f64 / 100.0;
+    let ready = ensure_ready()?;
+    let conn = open_database(ready)?;
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute(
+            "INSERT INTO recurring_bills (name, amount, currency, due_day, active)
+             VALUES (?1, ?2, ?3, ?4, 1)",
+            params![name, amount_value, currency, due_day],
+        )?;
+        load_dashboard(tx)
+    })
+}
+
+#[tauri::command]
+fn toggle_recurring_bill(id: i64) -> Result<Dashboard, String> {
+    let ready = ensure_ready()?;
+    let conn = open_database(ready)?;
+    if !bill_exists(&conn, id).map_err(|e| e.to_string())? {
+        return Err("Recurring bill not found.".into());
+    }
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute(
+            "UPDATE recurring_bills
+             SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END
+             WHERE id = ?1",
+            params![id],
+        )?;
+        load_dashboard(tx)
+    })
+}
+
+#[tauri::command]
+fn delete_recurring_bill(id: i64) -> Result<Dashboard, String> {
+    let ready = ensure_ready()?;
+    let conn = open_database(ready)?;
+    if !bill_exists(&conn, id).map_err(|e| e.to_string())? {
+        return Err("Recurring bill not found.".into());
+    }
+    db::with_immediate_tx(&conn, |tx| {
+        tx.execute("DELETE FROM recurring_bills WHERE id = ?1", params![id])?;
+        load_dashboard(tx)
+    })
 }
 
 #[tauri::command]
@@ -6196,6 +6541,12 @@ pub fn run() {
             gpu_status,
             set_gpu_choice,
             get_dashboard,
+            get_monthly_goal,
+            set_monthly_goal,
+            list_recurring_bills,
+            add_recurring_bill,
+            toggle_recurring_bill,
+            delete_recurring_bill,
             sync_tray_state,
             bump_pipeline,
             log_work,
@@ -7433,6 +7784,168 @@ mod tests {
         assert_eq!(workspace.energy_matrix.get("dev"), Some(&100));
         assert_eq!(workspace.sites[0].target_rate_minor, 4250);
         drop(guard);
+    }
+
+    #[test]
+    fn goal_math_and_month_helpers_handle_zero_targets_and_rollovers() {
+        assert_eq!(goal_math(0.0, 500.0), (0.0, 0.0));
+        assert_eq!(goal_math(-10.0, 500.0), (0.0, 0.0));
+        assert_eq!(goal_math(f64::NAN, 10.0), (0.0, 0.0));
+        let (pct, remaining) = goal_math(1000.0, 800.0);
+        assert!((pct - 80.0).abs() < 1e-9);
+        assert!((remaining - 200.0).abs() < 1e-9);
+        let (pct, remaining) = goal_math(1000.0, 1500.0);
+        assert!((pct - 150.0).abs() < 1e-9);
+        assert_eq!(remaining, 0.0);
+        assert_eq!(goal_math(1000.0, f64::NAN).0, 0.0);
+
+        assert_eq!(previous_month("2026-01").as_deref(), Some("2025-12"));
+        assert_eq!(previous_month("2026-03").as_deref(), Some("2026-02"));
+        assert_eq!(previous_month("bad"), None);
+        assert_eq!(resolve_month(None, "2026-12-25").unwrap(), "2026-12");
+        assert_eq!(
+            resolve_month(Some(" 2026-07 "), "2026-12-25").unwrap(),
+            "2026-07"
+        );
+        assert!(resolve_month(Some("2026-13"), "2026-12-25").is_err());
+        assert!(resolve_month(Some("26-01"), "2026-12-25").is_err());
+    }
+
+    #[test]
+    fn monthly_goal_progress_uses_settled_payouts_and_streak() {
+        let (_dir, conn) = temp_database("goals-progress");
+        conn.execute(
+            "INSERT INTO payouts
+                (platform_id, paid_at, amount_usd_cents, settled_inr_paise, net_inr)
+             VALUES (NULL, '2098-12-10 10:00:00', 100000, 8000000, NULL),
+                    (NULL, '2099-01-15 10:00:00', 150000, 12000000, NULL),
+                    (NULL, '2099-02-05 10:00:00', 100000, 4000000, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO earnings_goals (month, target_amount, currency, updated_at)
+             VALUES ('2098-12', 1000, 'USD', datetime('now')),
+                    ('2099-01', 1000, 'USD', datetime('now')),
+                    ('2099-02', 50000, 'INR', datetime('now'))",
+            [],
+        )
+        .unwrap();
+
+        let usd = load_monthly_goal(&conn, "2099-01").unwrap();
+        assert_eq!(usd.currency, "USD");
+        assert_eq!(usd.target, 1000.0);
+        assert_eq!(usd.earned, 1500.0);
+        assert!((usd.percentage - 150.0).abs() < 1e-9);
+        assert_eq!(usd.remaining, 0.0);
+        assert_eq!(usd.goal_streak, 2);
+
+        let inr = load_monthly_goal(&conn, "2099-02").unwrap();
+        assert_eq!(inr.currency, "INR");
+        assert_eq!(inr.target, 50000.0);
+        assert_eq!(inr.earned, 40000.0);
+        assert!((inr.percentage - 80.0).abs() < 1e-9);
+        assert_eq!(inr.remaining, 10000.0);
+        assert_eq!(inr.goal_streak, 0);
+
+        let missing = load_monthly_goal(&conn, "2099-03").unwrap();
+        assert_eq!(missing.target, 0.0);
+        assert_eq!(missing.percentage, 0.0);
+        assert_eq!(missing.remaining, 0.0);
+        assert_eq!(missing.goal_streak, 0);
+    }
+
+    #[test]
+    fn goal_and_recurring_bill_commands_round_trip_and_validate() {
+        let (_guard, _dir) = shared_data_dir();
+        {
+            let ready = ensure_ready().expect("ready");
+            let conn = open_database(ready).expect("open");
+            conn.execute(
+                "INSERT INTO payouts
+                    (platform_id, paid_at, amount_usd_cents, settled_inr_paise, net_inr)
+                 VALUES (NULL, '2077-01-10 10:00:00', 100000, 8000000, NULL),
+                        (NULL, '2077-02-15 10:00:00', 150000, 12000000, NULL)",
+                [],
+            )
+            .expect("seed payouts");
+        }
+        let _ =
+            set_monthly_goal(Some("2077-01".into()), "1000".into(), "USD".into()).expect("goal 1");
+        let _ =
+            set_monthly_goal(Some("2077-02".into()), "1000".into(), "USD".into()).expect("goal 2");
+        let goal = get_monthly_goal(Some("2077-02".into())).expect("get goal");
+        assert_eq!(goal.month, "2077-02");
+        assert_eq!(goal.currency, "USD");
+        assert_eq!(goal.target, 1000.0);
+        assert_eq!(goal.earned, 1500.0);
+        assert_eq!(goal.remaining, 0.0);
+        assert_eq!(goal.goal_streak, 2);
+        assert!((goal.percentage - 150.0).abs() < 1e-9);
+
+        let _ =
+            set_monthly_goal(Some("2077-03".into()), "0".into(), "INR".into()).expect("zero goal");
+        let zero = get_monthly_goal(Some("2077-03".into())).expect("zero goal read");
+        assert_eq!(zero.target, 0.0);
+        assert_eq!(zero.percentage, 0.0);
+        assert_eq!(zero.remaining, 0.0);
+        assert_eq!(zero.currency, "INR");
+        let current = get_monthly_goal(None).expect("current month goal");
+        let today_value = {
+            let ready = ensure_ready().expect("ready");
+            let conn = open_database(ready).expect("open");
+            today(&conn).expect("today")
+        };
+        assert_eq!(current.month, today_value[..7]);
+
+        assert!(set_monthly_goal(Some("2077-13".into()), "10".into(), "USD".into()).is_err());
+        assert!(set_monthly_goal(Some("2077-04".into()), "10".into(), "EUR".into()).is_err());
+        assert!(set_monthly_goal(Some("2077-04".into()), "abc".into(), "USD".into()).is_err());
+
+        let added = add_recurring_bill("Test Rent".into(), "12000".into(), "INR".into(), Some(5))
+            .expect("add bill");
+        let bill = added
+            .recurring_bills
+            .iter()
+            .find(|bill| bill.name == "Test Rent")
+            .expect("bill row")
+            .clone();
+        assert_eq!(bill.amount, 12000.0);
+        assert_eq!(bill.currency, "INR");
+        assert_eq!(bill.due_day, Some(5));
+        assert!(bill.active);
+        assert!(list_recurring_bills()
+            .expect("list bills")
+            .iter()
+            .any(|row| row.id == bill.id));
+
+        assert!(add_recurring_bill(" ".into(), "10".into(), "INR".into(), None).is_err());
+        assert!(add_recurring_bill("Bad".into(), "0".into(), "INR".into(), None).is_err());
+        assert!(add_recurring_bill("Bad".into(), "10".into(), "EUR".into(), None).is_err());
+        assert!(add_recurring_bill("Bad".into(), "10".into(), "INR".into(), Some(32)).is_err());
+
+        let toggled = toggle_recurring_bill(bill.id).expect("toggle bill");
+        assert!(
+            !toggled
+                .recurring_bills
+                .iter()
+                .find(|row| row.id == bill.id)
+                .expect("bill row")
+                .active
+        );
+        let deleted = delete_recurring_bill(bill.id).expect("delete bill");
+        assert!(!deleted.recurring_bills.iter().any(|row| row.id == bill.id));
+        assert!(toggle_recurring_bill(999_999).is_err());
+        assert!(delete_recurring_bill(999_999).is_err());
+
+        let ready = ensure_ready().expect("ready");
+        let conn = open_database(ready).expect("open");
+        conn.execute("DELETE FROM recurring_bills WHERE name = 'Test Rent'", [])
+            .expect("cleanup bills");
+        conn.execute("DELETE FROM earnings_goals WHERE month LIKE '2077-%'", [])
+            .expect("cleanup goals");
+        conn.execute("DELETE FROM payouts WHERE paid_at LIKE '2077-%'", [])
+            .expect("cleanup payouts");
     }
 
     fn rate_update(

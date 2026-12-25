@@ -38,6 +38,7 @@ import { loadTodos as parseTodos, TODO_STORAGE_KEY } from "./lib/todos";
 import { buildRigLabels, maskRigName, readPrivacyMask, writePrivacyMask } from "./lib/privacy";
 import Ambient from "./components/Ambient";
 import CommandBar from "./components/CommandBar";
+import GoalsPanel from "./components/GoalsPanel";
 import TodayBlock from "./components/TodayBlock";
 import PipelineStrip from "./components/PipelineStrip";
 import PlatformBoard from "./components/PlatformBoard";
@@ -691,6 +692,13 @@ export default function App() {
           onTogglePrivacy={() => setPrivacyMode((v) => !v)}
           onWipeLogs={() => void wipeLogs()}
           wipingLogs={wipingLogs}
+        />
+
+        <GoalsPanel
+          data={data}
+          onSaved={absorb}
+          notify={notify}
+          privacyMode={privacyMode}
         />
 
         <TodayBlock

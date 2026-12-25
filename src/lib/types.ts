@@ -79,6 +79,25 @@ export type WeekBucket = {
   actualMins: number;
 };
 
+export type MonthlyGoal = {
+  month: string;
+  currency: "USD" | "INR";
+  target: number;
+  earned: number;
+  percentage: number;
+  remaining: number;
+  goalStreak: number;
+};
+
+export type RecurringBill = {
+  id: number;
+  name: string;
+  amount: number;
+  currency: "USD" | "INR";
+  dueDay: number | null;
+  active: boolean;
+};
+
 export type Dashboard = {
   today: string;
   pipeline: PipelineRow[];
@@ -90,6 +109,8 @@ export type Dashboard = {
   todayIdx: number;
   week: WeekBucket[];
   weeklyTargetHours?: number | null;
+  monthlyGoal: MonthlyGoal;
+  recurringBills: RecurringBill[];
 };
 
 export type StartupStatus = {

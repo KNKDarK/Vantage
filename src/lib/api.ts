@@ -10,7 +10,9 @@ import type {
   ExportReport,
   GpuStatus,
   LocalStorageMigrationPayload,
+  MonthlyGoal,
   Note,
+  RecurringBill,
   OperatorState,
   RestoreReport,
   ReviewOutcome,
@@ -35,6 +37,21 @@ export const api = {
   setGpuChoice: (name: string) => invoke<GpuStatus>("set_gpu_choice", { name }),
 
   getDashboard: () => invoke<Dashboard>("get_dashboard"),
+
+  getMonthlyGoal: (month: string | null = null) =>
+    invoke<MonthlyGoal>("get_monthly_goal", { month }),
+
+  setMonthlyGoal: (month: string | null, target: string, currency: string) =>
+    invoke<Dashboard>("set_monthly_goal", { month, target, currency }),
+
+  listRecurringBills: () => invoke<RecurringBill[]>("list_recurring_bills"),
+
+  addRecurringBill: (name: string, amount: string, currency: string, dueDay: number | null = null) =>
+    invoke<Dashboard>("add_recurring_bill", { name, amount, currency, dueDay }),
+
+  toggleRecurringBill: (id: number) => invoke<Dashboard>("toggle_recurring_bill", { id }),
+
+  deleteRecurringBill: (id: number) => invoke<Dashboard>("delete_recurring_bill", { id }),
 
   bumpPipeline: (metric: string, delta: number) =>
     invoke<Dashboard>("bump_pipeline", { metric, delta }),

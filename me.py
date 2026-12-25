@@ -2843,6 +2843,265 @@ def cmd_todos(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
         print(f"[{mark}] ({r['priority']}) {r['id']}  {r['text']}")
 
 
+def _valid_month(month: str) -> bool:
+    parts = month.split("-")
+    if len(parts) != 2 or len(parts[0]) != 4 or len(parts[1]) != 2:
+        return False
+    if not (
+        parts[0].isascii()
+        and parts[0].isdigit()
+        and parts[1].isascii()
+        and parts[1].isdigit()
+    ):
+        return False
+    year = int(parts[0])
+    month_number = int(parts[1])
+    return 1900 <= year <= 9999 and 1 <= month_number <= 12
+
+
+def _resolve_month(raw, conn: sqlite3.Connection) -> str:
+    value = (raw or "").strip()
+    if not value:
+        value = today_str(conn)[:7]
+    if not _valid_month(value):
+        raise ValueError("Month must look like YYYY-MM.")
+    return value
+
+
+def _previous_month(month: str) -> str | None:
+    if not _valid_month(month):
+        return None
+    year = int(month[:4])
+    month_number = int(month[5:])
+    if month_number == 1:
+        year -= 1
+        month_number = 12
+    else:
+        month_number -= 1
+    if year < 1900:
+        return None
+    return f"{year:04d}-{month_number:02d}"
+
+
+def _default_currency(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT currency FROM user_preferences WHERE id = 1").fetchone()
+    value = (row["currency"] if row else "") or ""
+    return value if value in {"INR", "USD"} else "USD"
+
+
+def _sanitize_amount(value) -> float:
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return amount if math.isfinite(amount) and amount > 0 else 0.0
+
+
+def _month_earned(conn: sqlite3.Connection, month: str, currency: str) -> float:
+    if currency == "INR":
+        row = conn.execute(
+            "SELECT COALESCE(SUM(COALESCE(settled_inr_paise, net_inr, 0)), 0) "
+            "FROM payouts WHERE substr(paid_at, 1, 7) = ?",
+            (month,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount_usd_cents), 0) "
+            "FROM payouts WHERE substr(paid_at, 1, 7) = ?",
+            (month,),
+        ).fetchone()
+    return int(row[0] or 0) / 100.0 if row else 0.0
+
+
+def goal_math(target, earned) -> tuple[float, float]:
+    """Returns (percentage, remaining). A zero target never divides by zero."""
+    safe_target = _sanitize_amount(target)
+    safe_earned = _sanitize_amount(earned)
+    if safe_target <= 0:
+        return 0.0, 0.0
+    return (safe_earned / safe_target) * 100.0, max(0.0, safe_target - safe_earned)
+
+
+def goal_streak(conn: sqlite3.Connection, month: str) -> int:
+    streak = 0
+    cursor: str | None = month
+    while cursor and streak < 120:
+        row = conn.execute(
+            "SELECT target_amount, currency FROM earnings_goals WHERE month = ?", (cursor,)
+        ).fetchone()
+        if row is None:
+            break
+        target = _sanitize_amount(row["target_amount"])
+        currency = (row["currency"] or "").strip().upper()
+        if target <= 0 or currency not in {"INR", "USD"}:
+            break
+        if _month_earned(conn, cursor, currency) < target:
+            break
+        streak += 1
+        cursor = _previous_month(cursor)
+    return streak
+
+
+def goal_progress(conn: sqlite3.Connection, month=None) -> dict:
+    resolved = _resolve_month(month, conn)
+    row = conn.execute(
+        "SELECT target_amount, currency FROM earnings_goals WHERE month = ?", (resolved,)
+    ).fetchone()
+    if row is None:
+        target = 0.0
+        currency = _default_currency(conn)
+    else:
+        raw_currency = (row["currency"] or "").strip().upper()
+        if raw_currency in {"INR", "USD"}:
+            currency = raw_currency
+            target = _sanitize_amount(row["target_amount"])
+        else:
+            currency = _default_currency(conn)
+            target = 0.0
+    earned = _month_earned(conn, resolved, currency)
+    percentage, remaining = goal_math(target, earned)
+    return {
+        "month": resolved,
+        "currency": currency,
+        "target": target,
+        "earned": earned,
+        "percentage": percentage,
+        "remaining": remaining,
+        "goal_streak": goal_streak(conn, resolved),
+    }
+
+
+def format_goal_amount(amount, currency: str) -> str:
+    minor = int(round(_sanitize_amount(amount) * 100))
+    symbol = "$" if currency == "USD" else "Rs."
+    return f"{symbol}{format_minor_units(minor)}"
+
+
+def cmd_goal(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    try:
+        month = _resolve_month(getattr(args, "month", None), conn)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    amount_arg = getattr(args, "amount", None)
+    if amount_arg is not None:
+        try:
+            target_minor = parse_minor_units(str(amount_arg).strip())
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(1)
+        currency_arg = getattr(args, "currency", None)
+        if currency_arg:
+            currency = str(currency_arg).strip().upper()
+            if currency not in {"INR", "USD"}:
+                print("Currency must be USD or INR.", file=sys.stderr)
+                sys.exit(1)
+        else:
+            row = conn.execute(
+                "SELECT currency FROM earnings_goals WHERE month = ?", (month,)
+            ).fetchone()
+            currency = (row["currency"] if row else None) or _default_currency(conn)
+        conn.execute(
+            "INSERT INTO earnings_goals (month, target_amount, currency, updated_at) "
+            "VALUES (?, ?, ?, datetime('now')) "
+            "ON CONFLICT(month) DO UPDATE SET target_amount = excluded.target_amount, "
+            "currency = excluded.currency, updated_at = excluded.updated_at",
+            (month, target_minor / 100.0, currency),
+        )
+        conn.commit()
+    progress = goal_progress(conn, month)
+    print(
+        f"Goal {progress['month']} ({progress['currency']}): "
+        f"earned {format_goal_amount(progress['earned'], progress['currency'])} / "
+        f"target {format_goal_amount(progress['target'], progress['currency'])} "
+        f"({progress['percentage']:.1f}%), remaining "
+        f"{format_goal_amount(progress['remaining'], progress['currency'])}, "
+        f"streak {progress['goal_streak']} month(s)"
+    )
+
+
+def cmd_bills(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    action = getattr(args, "action", "list")
+    if action == "add":
+        name = (getattr(args, "name", None) or "").strip()
+        if not name:
+            print("Bill name is required.", file=sys.stderr)
+            sys.exit(1)
+        amount_arg = getattr(args, "amount", None)
+        if amount_arg is None:
+            print("Pass --amount for the bill.", file=sys.stderr)
+            sys.exit(1)
+        try:
+            amount_minor = parse_minor_units(str(amount_arg).strip())
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(1)
+        if amount_minor <= 0:
+            print("Bill amount must be greater than zero.", file=sys.stderr)
+            sys.exit(1)
+        currency_arg = getattr(args, "currency", None) or _default_currency(conn)
+        currency = str(currency_arg).strip().upper()
+        if currency not in {"INR", "USD"}:
+            print("Currency must be USD or INR.", file=sys.stderr)
+            sys.exit(1)
+        due_day = getattr(args, "due_day", None)
+        if due_day is not None and not (1 <= int(due_day) <= 31):
+            print("Due day must be between 1 and 31.", file=sys.stderr)
+            sys.exit(1)
+        conn.execute(
+            "INSERT INTO recurring_bills (name, amount, currency, due_day, active) "
+            "VALUES (?, ?, ?, ?, 1)",
+            (
+                name,
+                amount_minor / 100.0,
+                currency,
+                int(due_day) if due_day is not None else None,
+            ),
+        )
+        conn.commit()
+        print(f"Added bill: {name}")
+    elif action in {"toggle", "delete"}:
+        bill_id = getattr(args, "id", None)
+        if bill_id is None:
+            print("Provide --id.", file=sys.stderr)
+            sys.exit(1)
+        exists = conn.execute(
+            "SELECT id FROM recurring_bills WHERE id = ?", (int(bill_id),)
+        ).fetchone()
+        if not exists:
+            print("Recurring bill not found.", file=sys.stderr)
+            sys.exit(1)
+        if action == "toggle":
+            conn.execute(
+                "UPDATE recurring_bills SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END "
+                "WHERE id = ?",
+                (int(bill_id),),
+            )
+        else:
+            conn.execute("DELETE FROM recurring_bills WHERE id = ?", (int(bill_id),))
+        conn.commit()
+    rows = conn.execute(
+        "SELECT id, name, amount, currency, due_day, active FROM recurring_bills "
+        "ORDER BY active DESC, COALESCE(due_day, 32), id"
+    ).fetchall()
+    totals = {"INR": 0.0, "USD": 0.0}
+    for row in rows:
+        mark = "ON " if row["active"] else "OFF"
+        due = f", due day {row['due_day']}" if row["due_day"] is not None else ""
+        print(
+            f"[{mark}] #{row['id']} {row['name']} - "
+            f"{format_goal_amount(row['amount'], row['currency'])}{due}"
+        )
+        if row["active"]:
+            totals[row["currency"]] = totals.get(row["currency"], 0.0) + float(row["amount"])
+    active_summary = ", ".join(
+        f"{currency} {format_goal_amount(totals[currency], currency)}"
+        for currency in ("INR", "USD")
+        if totals.get(currency, 0.0) > 0
+    )
+    print(f"Active bills total: {active_summary or 'none'}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="me", description="Personal Command Center CLI")
     sub = p.add_subparsers(dest="cmd")
@@ -2942,6 +3201,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_todos.add_argument("action", nargs="?", default="list", choices=["list", "add", "done", "rm"])
     sp_todos.add_argument("--priority", default="med", choices=["low", "med", "high"])
     sp_todos.add_argument("rest", nargs="*")
+
+    sp_goal = sub.add_parser("goal", help="View or set the monthly earnings goal")
+    sp_goal.add_argument("amount", nargs="?", default=None)
+    sp_goal.add_argument("--month", default=None)
+    sp_goal.add_argument("--currency", default=None)
+
+    sp_bills = sub.add_parser("bills", help="List or manage recurring monthly bills")
+    sp_bills.add_argument(
+        "action", nargs="?", default="list", choices=["list", "add", "toggle", "delete"]
+    )
+    sp_bills.add_argument("--id", type=int, default=None)
+    sp_bills.add_argument("--name", default=None)
+    sp_bills.add_argument("--amount", default=None)
+    sp_bills.add_argument("--currency", default=None)
+    sp_bills.add_argument("--due-day", dest="due_day", type=int, default=None)
     return p
 
 
@@ -2978,6 +3252,8 @@ def main() -> None:
         "export": cmd_export,
         "prefs": cmd_prefs,
         "todos": cmd_todos,
+        "goal": cmd_goal,
+        "bills": cmd_bills,
     }
     dispatch[args.cmd](conn, args)
 

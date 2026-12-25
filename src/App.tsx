@@ -684,6 +684,7 @@ export default function App() {
           todayIdx={data.todayIdx}
           week={data.week}
           weeklyTargetHours={data.weeklyTargetHours ?? null}
+          privacyMode={privacyMode}
           onStartBlock={startBlock}
           onUpdateDay={updateDay}
         />

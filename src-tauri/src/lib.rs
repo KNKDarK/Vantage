@@ -2073,7 +2073,8 @@ const MAX_AI_PROMPT_CHARS: usize = 8000;
 fn save_ai_prompts_in_dir(dir: &Path, evening: &str, weekly: &str) -> Result<AppConfig, String> {
     let evening = evening.trim();
     let weekly = weekly.trim();
-    if evening.chars().count() > MAX_AI_PROMPT_CHARS || weekly.chars().count() > MAX_AI_PROMPT_CHARS {
+    if evening.chars().count() > MAX_AI_PROMPT_CHARS || weekly.chars().count() > MAX_AI_PROMPT_CHARS
+    {
         return Err(format!(
             "AI prompts must be at most {MAX_AI_PROMPT_CHARS} characters each."
         ));
@@ -3065,13 +3066,7 @@ fn evaluate_week_blocking(reason: String) -> Result<WeekEvaluation, String> {
     let user_prompt = build_week_debrief_user_prompt(&reason, &stats);
     let system_prompt = resolve_ai_prompt(&cfg.weekly_debrief_prompt, WEEK_DEBRIEF_SYSTEM);
 
-    let review = llm_json(
-        &cfg,
-        &system_prompt,
-        &user_prompt,
-        "week_debrief",
-        schema,
-    )?;
+    let review = llm_json(&cfg, &system_prompt, &user_prompt, "week_debrief", schema)?;
 
     let points = review
         .get("points")
@@ -4823,8 +4818,9 @@ fn update_ai_prompts(
     weekly_debrief_prompt: String,
 ) -> Result<AiPrompts, String> {
     ensure_ready()?;
-    let updated = save_ai_prompts_in_dir(&data_dir(), &evening_digest_prompt, &weekly_debrief_prompt)
-        .map_err(|error| redact_profile_paths(&error))?;
+    let updated =
+        save_ai_prompts_in_dir(&data_dir(), &evening_digest_prompt, &weekly_debrief_prompt)
+            .map_err(|error| redact_profile_paths(&error))?;
     Ok(ai_prompts_from_config(&updated))
 }
 
@@ -5369,8 +5365,7 @@ fn export_csv_to_dir(
         let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
         let col_count = headers.len();
         let mut rows = if let (Some(_), Some((start, end))) = (date_col, bounds.as_ref()) {
-            stmt.query(params![start, end])
-                .map_err(|e| e.to_string())?
+            stmt.query(params![start, end]).map_err(|e| e.to_string())?
         } else {
             stmt.query([]).map_err(|e| e.to_string())?
         };
@@ -5877,10 +5872,34 @@ fn handle_tray_menu<R: Runtime>(app: &AppHandle<R>, event: tauri::menu::MenuEven
 }
 
 fn setup_tray<R: Runtime>(app: &mut tauri::App<R>) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, TRAY_MENU_SHOW, "Show / Focus Vantage", true, None::<&str>)?;
-    let start = MenuItem::with_id(app, TRAY_MENU_TIMER_START, "Start Focus Timer", true, None::<&str>)?;
-    let pause = MenuItem::with_id(app, TRAY_MENU_TIMER_PAUSE, "Pause Focus Timer", true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, TRAY_MENU_TIMER_STOP, "Stop Focus Timer", true, None::<&str>)?;
+    let show = MenuItem::with_id(
+        app,
+        TRAY_MENU_SHOW,
+        "Show / Focus Vantage",
+        true,
+        None::<&str>,
+    )?;
+    let start = MenuItem::with_id(
+        app,
+        TRAY_MENU_TIMER_START,
+        "Start Focus Timer",
+        true,
+        None::<&str>,
+    )?;
+    let pause = MenuItem::with_id(
+        app,
+        TRAY_MENU_TIMER_PAUSE,
+        "Pause Focus Timer",
+        true,
+        None::<&str>,
+    )?;
+    let stop = MenuItem::with_id(
+        app,
+        TRAY_MENU_TIMER_STOP,
+        "Stop Focus Timer",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, TRAY_MENU_QUIT, "Quit", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -5924,7 +5943,8 @@ fn register_quick_capture<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> 
 fn sync_tray_state(app: AppHandle, running: bool, label: String) -> Result<(), String> {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let tooltip = tray_tooltip(running, &label);
-        tray.set_tooltip(Some(&tooltip)).map_err(|e| e.to_string())?;
+        tray.set_tooltip(Some(&tooltip))
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -5986,10 +6006,8 @@ pub fn run() {
                 let _ = write_crash_report(&data_dir(), &format!("tray setup skipped: {error}"));
             }
             if let Err(error) = register_quick_capture(app.handle()) {
-                let _ = write_crash_report(
-                    &data_dir(),
-                    &format!("global shortcut skipped: {error}"),
-                );
+                let _ =
+                    write_crash_report(&data_dir(), &format!("global shortcut skipped: {error}"));
             }
             Ok(())
         })
@@ -6739,7 +6757,10 @@ mod tests {
     fn ai_prompt_override_and_fallback_round_trip_config() {
         assert_eq!(resolve_ai_prompt("", "builtin"), "builtin");
         assert_eq!(resolve_ai_prompt("   \n\t", "builtin"), "builtin");
-        assert_eq!(resolve_ai_prompt("  custom prompt  ", "builtin"), "custom prompt");
+        assert_eq!(
+            resolve_ai_prompt("  custom prompt  ", "builtin"),
+            "custom prompt"
+        );
         assert!(EVENING_DIGEST_SYSTEM.contains("productivity coach"));
         assert!(WEEK_DEBRIEF_SYSTEM.contains("weekly work debrief"));
         let defaults = AppConfig::default();
@@ -8532,7 +8553,8 @@ finally:
         assert!(rust_notes.contains("' =1+1"), "{rust_notes}");
         let rust_payouts = fs::read_to_string(rust_csv.join("payouts.csv")).unwrap();
         assert!(
-            rust_payouts.contains("1050,83000\r\n") || rust_payouts.contains("1,outlier,2026-01-02 04:00:00,1050,83000,,0,,\r\n"),
+            rust_payouts.contains("1050,83000\r\n")
+                || rust_payouts.contains("1,outlier,2026-01-02 04:00:00,1050,83000,,0,,\r\n"),
             "payout CSV must contain integer minor units without decimals: {rust_payouts}"
         );
         assert!(
@@ -9064,7 +9086,10 @@ finally:
         assert!(financial_year_bounds("2026-27").is_err());
         assert!(parse_fx_rate("83.25").is_ok());
         for invalid in ["0", "1e3", "-1", "NaN", ".5", "1.2.3", ""] {
-            assert!(parse_fx_rate(invalid).is_err(), "{invalid} must be rejected");
+            assert!(
+                parse_fx_rate(invalid).is_err(),
+                "{invalid} must be rejected"
+            );
         }
 
         let out = dir.join("csv-fy");
@@ -9086,10 +9111,7 @@ finally:
             tray_tooltip(true, "Focus 50m on Outlier"),
             "Vantage — Focus: Focus 50m on Outlier"
         );
-        assert_eq!(
-            tray_tooltip(true, "   "),
-            "Vantage — Focus timer running"
-        );
+        assert_eq!(tray_tooltip(true, "   "), "Vantage — Focus timer running");
         let default = default_quick_capture_shortcut();
         if cfg!(target_os = "macos") {
             assert_eq!(default, "Command+Shift+V");

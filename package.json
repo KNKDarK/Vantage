@@ -22,7 +22,8 @@
     "preview": "vite preview",
     "test": "node --test --experimental-strip-types tests/*.test.mjs",
     "lint": "eslint src tests vite.config.ts --max-warnings 0",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "prepare": "node -e \"try{require('child_process').execSync('git config core.hooksPath .githooks',{stdio:'ignore'})}catch{}\""
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",

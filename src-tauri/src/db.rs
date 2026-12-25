@@ -50,14 +50,12 @@ fn derive_backup_keys(password: &str, salt: &[u8], iterations: u32) -> ([u8; 32]
 
 fn xor_backup_keystream(enc_key: &[u8; 32], nonce: &[u8], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    let mut counter: u64 = 1;
-    for chunk in data.chunks(32) {
+    for (counter, chunk) in (1_u64..).zip(data.chunks(32)) {
         let mut mac = Hmac::<Sha256>::new_from_slice(enc_key).expect("HMAC accepts any key size");
         mac.update(nonce);
         mac.update(&counter.to_be_bytes());
         let block = mac.finalize().into_bytes();
         out.extend(chunk.iter().zip(block.iter()).map(|(byte, key)| byte ^ key));
-        counter += 1;
     }
     out
 }
@@ -79,7 +77,8 @@ pub fn encrypt_backup_bytes(password: &str, plaintext: &[u8]) -> Result<Vec<u8>,
     let mut salt = [0u8; ENC_SALT_LEN];
     let mut nonce = [0u8; ENC_NONCE_LEN];
     getrandom::getrandom(&mut salt).map_err(|e| format!("Could not generate backup salt: {e}"))?;
-    getrandom::getrandom(&mut nonce).map_err(|e| format!("Could not generate backup nonce: {e}"))?;
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| format!("Could not generate backup nonce: {e}"))?;
     let (enc_key, mac_key) = derive_backup_keys(password, &salt, ENC_PBKDF2_ITERATIONS);
     let mut out = Vec::with_capacity(ENC_HEADER_LEN + plaintext.len() + ENC_TAG_LEN);
     out.extend_from_slice(ENC_MAGIC);
@@ -104,12 +103,7 @@ pub fn decrypt_backup_bytes(password: &str, payload: &[u8]) -> Result<Vec<u8>, S
     if &payload[..ENC_MAGIC.len()] != ENC_MAGIC {
         return Err("Not a Vantage encrypted backup (.db.enc).".into());
     }
-    let iterations = u32::from_be_bytes([
-        payload[16],
-        payload[17],
-        payload[18],
-        payload[19],
-    ]);
+    let iterations = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
     if iterations == 0 || iterations > ENC_MAX_ITERATIONS {
         return Err(INVALID.into());
     }
@@ -1819,9 +1813,8 @@ pub fn create_encrypted_backup(
         fs::write(&encrypt_stage, &encrypted)
             .map_err(|e| format!("write encrypted backup: {e}"))?;
         sync_file(&encrypt_stage)?;
-        replace_file(&encrypt_stage, &target).map_err(|e| {
-            format!("move encrypted backup into place {}: {e}", target.display())
-        })?;
+        replace_file(&encrypt_stage, &target)
+            .map_err(|e| format!("move encrypted backup into place {}: {e}", target.display()))?;
         Ok(validation)
     })();
     let _ = fs::remove_file(&staging);
@@ -1895,9 +1888,13 @@ pub fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<PathBuf>, String> {
     let keep = keep.max(1);
     let mut regular: Vec<(PathBuf, SystemTime)> = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let Ok(entry) = entry else { continue; };
+        let Ok(entry) = entry else {
+            continue;
+        };
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue; };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         if !meta.is_file() {
             continue;
         }
@@ -1922,7 +1919,7 @@ pub fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<PathBuf>, String> {
         let modified = meta.modified().unwrap_or(UNIX_EPOCH);
         regular.push((path, modified));
     }
-    regular.sort_by(|a, b| b.1.cmp(&a.1));
+    regular.sort_by_key(|item| std::cmp::Reverse(item.1));
     let mut pruned = Vec::new();
     for (path, _) in regular.into_iter().skip(keep) {
         if fs::remove_file(&path).is_ok() {
@@ -2795,7 +2792,11 @@ mod tests {
     #[test]
     fn encrypted_backup_round_trip_wrong_password_and_prune() {
         // (a) encrypt -> decrypt round-trip matches original bytes exactly.
-        let plain: Vec<u8> = b"SQLite format 3\0".repeat(40).into_iter().chain((0..=255u8).cycle().take(517)).collect();
+        let plain: Vec<u8> = b"SQLite format 3\0"
+            .repeat(40)
+            .into_iter()
+            .chain((0..=255u8).cycle().take(517))
+            .collect();
         let encrypted = encrypt_backup_bytes("correct horse battery", &plain).expect("encrypt");
         assert_ne!(encrypted, plain);
         assert!(encrypted.starts_with(ENC_MAGIC));
@@ -2825,7 +2826,8 @@ mod tests {
             )
             .unwrap();
         }
-        let report = create_encrypted_backup(&db_path, None, "vault-pass-1").expect("encrypt backup");
+        let report =
+            create_encrypted_backup(&db_path, None, "vault-pass-1").expect("encrypt backup");
         let enc_path = PathBuf::from(&report.path);
         assert!(enc_path.is_file());
         assert_eq!(report.path, enc_path.display().to_string());
@@ -2851,7 +2853,11 @@ mod tests {
             err.to_lowercase().contains("password") || err.to_lowercase().contains("corrupt"),
             "{err}"
         );
-        assert_eq!(fs::read(&db_path).unwrap(), live_before, "live DB untouched");
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            live_before,
+            "live DB untouched"
+        );
         assert_eq!(
             fs::read_dir(dir.join("backups")).unwrap().count(),
             backups_before,
@@ -2886,7 +2892,8 @@ mod tests {
         fs::create_dir_all(&prune_dir).unwrap();
         let set_mtime = |path: &Path, secs: u64| {
             let file = OpenOptions::new().write(true).open(path).unwrap();
-            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
         };
         let safety_enc = prune_dir.join("pre-restore-old.db.enc");
         fs::write(&safety_enc, b"keep").unwrap();
@@ -2901,7 +2908,10 @@ mod tests {
         set_mtime(&old_db, 999);
         let pruned = prune_backups(&prune_dir, 2).expect("prune");
         assert_eq!(pruned.len(), 2, "4 regular backups with keep=2 prunes 2");
-        assert!(safety_enc.is_file(), "pre-restore .db.enc safety backup is kept");
+        assert!(
+            safety_enc.is_file(),
+            "pre-restore .db.enc safety backup is kept"
+        );
         assert!(prune_dir.join("vantage-backup-1002.db.enc").is_file());
         assert!(prune_dir.join("vantage-backup-1001.db.enc").is_file());
         assert!(!prune_dir.join("vantage-backup-1000.db.enc").exists());

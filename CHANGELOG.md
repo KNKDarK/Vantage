@@ -4,7 +4,7 @@ All notable changes to Vantage are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-12-24
+## [0.2.3] - 2026-12-25
 
 ### Added
 - SQLite concurrency hardening: both Rust and Python open `vantage.db` with `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`. Backup retention pruning keeps the 10 newest backups and always protects `pre-*` safety backups.
@@ -15,8 +15,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Optional password-encrypted backups (`.db.enc`): PBKDF2-HMAC-SHA256 key derivation, HMAC-SHA256 CTR keystream and authentication tag. Rust commands `create_encrypted_backup` / `restore_encrypted_backup` and `me.py backup --encrypt` / `me.py restore <path> --decrypt`. In `me.py` the password comes from `getpass` or `VANTAGE_BACKUP_PASSWORD`; it is never stored in config or logs.
 - Customizable Local AI prompts: optional `evening_digest_prompt` and `weekly_debrief_prompt` in `config.json` override the built-in defaults. The Data Vault modal edits both prompts, with a per-prompt reset to default. An empty or missing value falls back to the built-in default.
 - Data Vault modal: create an encrypted backup with a password prompt. The password is not persisted in React state or `localStorage`.
+- Payout receipts: a zero-dependency printable HTML receipt generator in `src/lib/receipt.ts`. Each payout row has a Receipt action that opens a modal with editable sender and reference fields, Print (Save as PDF) and Export HTML to `%LOCALAPPDATA%\Vantage\exports\`. Receipt numbers use the `VTG-<id>-<YYYYMMDD>` form, all inserted text is escaped, and Privacy Mode masks the preview only, never the printed or exported document.
+- Opt-in update check: the About section of the Data Vault has a manual Check for Updates button. It reads `https://api.github.com/repos/KNKDarK/Vantage/releases/latest` once, with a 5 to 8 second timeout and a `Vantage/<version>` user agent, and compares versions safely. There are no automatic checks, no telemetry and no auto-updater.
+- **Phase 1 — Privacy masking**: a Privacy Mode toggle (`Ctrl+Shift+P`, eye and eye-off button) adds `.privacy-mask` to every monetary value on screen. It changes no stored data and no export.
+- **Phase 2 — Smart Week-Plan drift**: progress bars compare planned and actual minutes for each day, so a week that drifts from the plan is visible at a glance.
+- **Phase 3 — Rate cards**: client and platform rate-card fields (agreed amount and currency) plus an agreed-versus-actual variance comparison. Migration `0011_platform_rate_card.sql`; the CLI command is `me.py rate`.
+- **Phase 4 — Earnings goals and recurring bills**: monthly earnings goals per currency, optional recurring bills, net surplus, and a goal streak. Migration `0012_goals_and_recurring_bills.sql`; the dashboard has a goal progress bar and inline editor; the CLI commands are `me.py goal` and `me.py bills`.
+- **Phase 5 — Payout receipts**: printable HTML-to-PDF receipts for any payout (see the receipt item above).
+- **Phase 6 — Manual update check**: opt-in GitHub Releases check (see the update item above), with Rust tests for the version comparison and the URL check.
 
 ### Changed
+- Every monetary value in the interface carries `.privacy-mask`, so Privacy Mode covers new panels too.
 - `prune_backups` in Rust and Python includes `.db.enc` files and never deletes `pre-*` safety backups.
 - `docs/DATABASE.md` and `config.example.json` document the FX/fee snapshot columns, the effective hourly rate columns, and the optional AI prompt keys.
 

@@ -8765,6 +8765,18 @@ mod tests {
             .execute_batch("BEGIN IMMEDIATE;")
             .expect("hold write lock");
 
+        // A waiter retries for the `busy_timeout` of 5 s. The blocker must give
+        // the lock back well inside that budget, even while Python processes
+        // start slowly on a loaded machine. A timer thread releases the lock on
+        // its own clock, so the hold stays a fixed 2.5 s and does not grow with
+        // the time it takes to spawn the children.
+        let hold = Duration::from_millis(2500);
+        debug_assert!(hold < Duration::from_millis(5000));
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            blocker.execute_batch("COMMIT;").map_err(|e| e.to_string())
+        });
+
         let mut children = Vec::new();
         for _ in 0..python_count {
             let child = python_cli_command(data_dir, legacy_dir, &["status"])
@@ -8774,13 +8786,13 @@ mod tests {
         }
         let rust_path = db_path.to_path_buf();
         let rust_thread = std::thread::spawn(move || db::initialize(&rust_path));
-        std::thread::sleep(Duration::from_millis(250));
-        blocker
-            .execute_batch("COMMIT;")
-            .expect("release write lock");
-        drop(blocker);
 
         let mut errors = Vec::new();
+        match release_thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(format!("blocker commit failed: {error}")),
+            Err(_) => errors.push("blocker thread panicked".into()),
+        }
         match rust_thread.join() {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => errors.push(format!("rust migration failed: {error}")),

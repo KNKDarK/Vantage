@@ -32,6 +32,14 @@ if [ -z "$STAGED" ] && [ "${FULL:-0}" != "1" ]; then
   exit 0
 fi
 
+# `git commit` runs this hook with GIT_INDEX_FILE pointing at the in-progress
+# commit index (.git/index.lock). Tools that use their own git repositories
+# inherit it: `cargo audit` fetches the RustSec advisory-db and writes that
+# repository's index through GIT_INDEX_FILE, which overwrites this commit's
+# index. Clear the repository environment before any check runs.
+unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_PREFIX \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
+
 has_match() {
   pattern="$1"
   if [ "${FULL:-0}" = "1" ]; then
@@ -109,9 +117,9 @@ fi
 # Python verify (same check as CI verify job)
 if [ "$PY_CHANGED" = "1" ]; then
   PYTHON=""
-  if command -v python >/dev/null 2>&1; then
+  if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
     PYTHON="python"
-  elif command -v py >/dev/null 2>&1; then
+  elif command -v py >/dev/null 2>&1 && py -3 --version >/dev/null 2>&1; then
     PYTHON="py -3"
   fi
   if [ -n "$PYTHON" ]; then
